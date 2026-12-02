@@ -1,6 +1,6 @@
-import {legacyResultView} from './read-policy.mjs';
+import {hasVerifiedClosure,legacyResultView} from './read-policy.mjs';
 /**
- * agent-bridge HTTP server (Codex → DSH direction).
+ * Agent Bridge hub for DeepSeek Harness, Codex and Antigravity.
  *
  * Mounted by index.js on DSH's loopback web server under the configured prefix.
  * It only ever receives messages from this machine and only ever talks to
@@ -10,6 +10,10 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { asNumber, asString, clip, contentText, isoNow, normalizePath } from './util.mjs'
 import { join } from 'node:path'
 import { createLifecycle } from './lifecycle.mjs'
+import { AGENT_SCHEMA, argumentError, INBOX_SCHEMA, SUPPORTED_SIDES, loopbackHttpUrl } from './contracts.mjs'
+import { BRIDGE_RULES_VERSION } from './rules.mjs'
+import { createAntigravityClient } from './antigravity-client.mjs'
+import { loopbackJson } from './loopback.mjs'
 
 const STATUSES = new Set(['DONE', 'BLOCKED', 'QUESTION', 'INFO'])
 const TERMINAL = new Set(['done', 'error', 'cancelled'])
@@ -30,7 +34,7 @@ class BridgeError extends Error {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-export function createBridgeServer({ ctx, store, config, codexRef, logger = console, version = '1.0.0' }) {
+export function createBridgeServer({ ctx, store, config, codexRef, logger = console, version = BRIDGE_RULES_VERSION }) {
   const prefix = config.prefix
   const workspaceRoot = typeof config.workspaceRoot === 'string' ? config.workspaceRoot : process.cwd()
   const maxWaitMs = clampNumber(config.maxWaitMs, 1000, 120000, 30000)
@@ -45,38 +49,89 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
   const requestIds = new Map()
   let disposed = false
   let endpointWritten
+  let publishOnRequest = true
+  let dshPeer
+  let upstreamHub
+  let removeCodexErrorListener
+  let removeCodexDoneListener
+  const standalone = config.hubMode === 'standalone'
+  const upstream = (route, body) => loopbackJson(new URL(route, upstreamHub), { token: store.token(), body, timeoutMs: 30_000 })
+  const antigravityClient = createAntigravityClient({ stateDir: store.dir })
   const lifecycle = createLifecycle({
     file: join(store.dir, 'lifecycle.json'),
-    async validateAgent(args) {
-      if (args.side !== 'deepseek') return
-      const sessions = await listSessions()
-      if (!sessions.some(item => canonicalId(publicSession(item).sessionId) === canonicalId(args.sessionId))) {
-        throw new BridgeError('agent/session-not-found', 'sessionId 不在真实宿主会话名录；请调用 deepseek_status 核对实际 sessionId 后登记，不要猜测', 404)
-      }
-    },
-    async deliver({ target, owner, task, eventId, content, replyRequired }) {
+    validateAgent,
+    discoverSessions,
+    async deliver(delivery) {
+      const { target, sender, task, eventId, header, content, replyRequired } = delivery
+      if (target.side === 'antigravity') return antigravityClient.deliver(delivery)
       if (target.side === 'deepseek') {
         if (content.length > MAX_SUMMARY) throw Object.assign(new BridgeError('request/too-large', `任务正文含投递头长度 ${content.length} 字符，当前上限 ${MAX_SUMMARY} 字符；请缩短或提供文件引用；未发送`, 413), { definitive: true })
-        const sent = await sendTask({ requestId: eventId, sessionId: target.sessionId, title: task.title, status: 'INFO', summary: content, mode: 'queue', replyRequired, replyThreadId: replyRequired ? owner.sessionId : undefined })
+        const input = {
+          requestId: eventId, sessionId: target.sessionId, title: task.title, status: 'INFO',
+          summary: content, mode: 'queue', replyRequired,
+          replyThreadId: replyRequired && sender?.side === 'codex' ? sender.sessionId : undefined,
+        }
+        let sent
+        if (standalone) {
+          if (!dshPeer) throw Object.assign(new BridgeError('dsh/unavailable', 'DeepSeek peer 未连接', 503), { definitive: true })
+          const peer = dshPeer
+          try {
+            sent = await loopbackJson(peer.deliveryEndpoint, { token: store.token(), body: { ...input, header } })
+            if (typeof sent?.taskId !== 'string' || !sent.taskId) throw new BridgeError('dsh/bad-receipt', 'DeepSeek peer 未返回投递编号', 502)
+          } catch (error) {
+            if (error.cause?.code === 'ECONNREFUSED') {
+              if (dshPeer === peer) dshPeer = undefined
+              throw Object.assign(new BridgeError('dsh/unavailable', 'DeepSeek peer 无法连接', 503), { definitive: true })
+            }
+            throw error
+          }
+        } else {
+          sent = await sendTask(input, { lifecycleHeader: header, direction: `${header.side}->dsh` })
+        }
         return { state: 'queued', transportTaskId: sent.taskId, side: 'deepseek', replyRequired }
       }
       if (!codexRef.client) throw Object.assign(new Error('Codex客户端不可用；未发送'), { definitive: true })
-      const sent = await codexRef.client.send({ threadId: target.sessionId, message: content, title: task.title, delivery: 'queue' })
+      let sent
+      try {
+        sent = await codexRef.client.send({ threadId: target.sessionId, message: content, title: task.title, delivery: 'queue', replyRequired })
+      } catch (error) {
+        const transportTaskId = error.taskId
+        if (replyRequired) void reportFailure({ transportTaskId, taskId: transportTaskId ? undefined : task.id, errorCode: error.code ?? 'codex/error' })
+        throw Object.assign(error, { transportTaskId })
+      }
       const result = await codexRef.client.status({ taskId: sent.taskId, metadataOnly: true })
-      if (result.error) throw Object.assign(new Error(result.error.message), { code: result.error.code })
+      if (result.state === 'error' || result.error) {
+        const errorCode = result.error?.code ?? 'codex/error'
+        if (replyRequired) void reportFailure({ transportTaskId: sent.taskId, errorCode, at: result.updatedAt })
+        throw Object.assign(new Error(result.error?.message ?? 'Codex delivery failed'), { code: errorCode, transportTaskId: sent.taskId })
+      }
       return { state: result.state, transportTaskId: sent.taskId, side: 'codex', replyRequired, note: result.note ?? '队列命令处理中；尚未证实接收或消费。' }
     },
     async lookupLegacy({ legacyTaskId, legacyDirection }) {
       if (legacyDirection === 'codex-to-deepseek') {
         const t = tasks.get(legacyTaskId)
-        return t ? { state: t.state } : undefined
+        if (t) return { state: t.state }
+        if (!dshPeer?.statusEndpoint) return undefined
+        try {
+          const status = await loopbackJson(dshPeer.statusEndpoint, { token: store.token(), body: { transportTaskId: legacyTaskId } })
+          return { state: status.state }
+        } catch { return undefined }
       }
       if (!codexRef.client) return undefined
       try { const t = await codexRef.client.status({ taskId: legacyTaskId, metadataOnly: true }); return { state: t.state } } catch { return undefined }
     },
-    async readReceipt({ receipt }) {
-      if (receipt.side === 'deepseek') { const t = tasks.get(receipt.transportTaskId); return t ? { ...receipt, ...publicTask(t) } : receipt }
-      if (receipt.side === 'codex' && codexRef.client) return { ...receipt, ...await codexRef.client.status({ taskId: receipt.transportTaskId, metadataOnly: !lifecycle.isTransportClosed(receipt.transportTaskId) }) }
+    async readReceipt({ task, receipt }) {
+      if (receipt.side === 'antigravity') return { ...receipt, ...antigravityClient.status({ taskId: receipt.transportTaskId }) }
+      if (receipt.side === 'deepseek') {
+        const t = tasks.get(receipt.transportTaskId)
+        if (t) return { ...receipt, ...legacyResultView(t, hasVerifiedClosure(task)) }
+        if (dshPeer?.statusEndpoint) {
+          const status = await loopbackJson(dshPeer.statusEndpoint, { token: store.token(), body: { transportTaskId: receipt.transportTaskId } })
+          return { ...receipt, ...legacyResultView(status, hasVerifiedClosure(task)) }
+        }
+        return receipt
+      }
+      if (receipt.side === 'codex' && codexRef.client) return { ...receipt, ...await codexRef.client.status({ taskId: receipt.transportTaskId, metadataOnly: false }) }
       return receipt
     },
   })
@@ -86,9 +141,137 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
     warn: (message) => logger.warn?.(message),
   }
 
+  async function reportFailure(args) {
+    if (disposed) return
+    try {
+      if (!upstreamHub) return await lifecycle.reportFailure(args)
+      const { taskId, transportTaskId, errorCode } = args
+      return await upstream('v2/alert', { taskId, transportTaskId, errorCode })
+    } catch (error) {
+      log.warn(`agent-bridge: failure alert could not be recorded (${error.code ?? 'bridge/internal'})`)
+    }
+  }
+
+  async function reportTargetStopped(args) {
+    if (disposed) return
+    try {
+      if (!upstreamHub) return await lifecycle.reportTargetStopped(args)
+      const { taskId, transportTaskId } = args
+      return await upstream('v2/alert', { taskId, transportTaskId, errorCode: 'target/stopped' })
+    } catch (error) {
+      log.warn(`agent-bridge: stopped notice could not be recorded (${error.code ?? 'bridge/internal'})`)
+    }
+  }
+
+  function reportDshFailure(task) {
+    if (task.replyRequired !== false) {
+      return reportFailure({ transportTaskId: task.taskId, errorCode: task.error?.code ?? 'dsh/error', at: task.updatedAt })
+    }
+  }
+
+  function reportDshStopped(task) {
+    if (task.replyRequired !== false) {
+      return reportTargetStopped({ transportTaskId: task.taskId, at: task.updatedAt })
+    }
+  }
+
+  function watchCodexClient(client) {
+    removeCodexErrorListener?.()
+    removeCodexDoneListener?.()
+    removeCodexErrorListener = client?.onTaskError?.(task =>
+      reportFailure({ transportTaskId: task.taskId, errorCode: task.error?.code ?? 'codex/error', at: task.updatedAt }))
+    removeCodexDoneListener = client?.onTaskDone?.(task =>
+      reportTargetStopped({ transportTaskId: task.taskId, at: task.updatedAt }))
+  }
+
+  async function validateDshSession(sessionId, requireAvailable = false) {
+    const sessions = await listSessions()
+    const session = sessions.map(publicSession).find(item => canonicalId(item.sessionId) === canonicalId(sessionId))
+    if (!session || (requireAvailable && (session.blank || !session.agentAvailable))) {
+      throw new BridgeError('agent/session-not-found', '会话无法接收任务或不在宿主会话名录中。请用 discover 核对目标。', 404)
+    }
+    return { sessionId: session.sessionId, title: session.title }
+  }
+
+  async function dshSessionHeaders() {
+    if (standalone) {
+      if (!dshPeer?.bridgeEndpoint) return []
+      const result = await loopbackJson(new URL('v2/peer/dsh/sessions', dshPeer.bridgeEndpoint), { token: store.token() })
+      return result.sessions ?? []
+    }
+    return (await listSessions()).map(publicSession)
+      .filter(session => session.sessionId && !session.blank && session.agentAvailable)
+      .map(({ sessionId, title }) => ({ sessionId, title }))
+  }
+
+  async function codexSessionHeaders(threadId) {
+    const threads = await codexRef.client?.listThreads?.({ all: true, limit: threadId ? 1 : 200, threadId }) ?? []
+    return threads.filter(thread => typeof thread.threadId === 'string')
+      .map(thread => ({ sessionId: thread.threadId, title: thread.title }))
+  }
+
+  function antigravitySessionHeader() {
+    const sessionId = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim()
+    if (!sessionId) return undefined
+    return { sessionId, title: process.env.ANTIGRAVITY_CONVERSATION_TITLE }
+  }
+
+  async function discoverSessions() {
+    const sources = await Promise.allSettled([dshSessionHeaders(), codexSessionHeaders()])
+    const sides = ['deepseek', 'codex']
+    const sessions = sources.flatMap((result, index) => result.status === 'fulfilled'
+      ? result.value.map(session => ({ ...session, side: sides[index] })) : [])
+    const antigravity = antigravitySessionHeader()
+    if (antigravity) sessions.push({ ...antigravity, side: 'antigravity' })
+    return sessions
+  }
+
+  async function validateAgent({ action, side, sessionId }) {
+    const connecting = action === 'connect'
+    if (side === 'deepseek') {
+      if (!standalone) return validateDshSession(sessionId, connecting)
+      if (dshPeer?.bridgeEndpoint) {
+        return loopbackJson(new URL('v2/peer/dsh/session', dshPeer.bridgeEndpoint), {
+          token: store.token(), body: { sessionId, ...(connecting && { requireAvailable: true }) },
+        })
+      }
+      if (connecting) throw new BridgeError('dsh/unavailable', 'DeepSeek peer 未连接，无法核实会话。', 503)
+      return undefined
+    }
+    if (side === 'codex') {
+      if (connecting && !codexRef.client?.listThreads) throw new BridgeError('codex/unavailable', 'Codex 会话名录不可用。', 503)
+      const sessions = await (connecting ? codexSessionHeaders(sessionId) : codexSessionHeaders(sessionId).catch(() => []))
+      const session = sessions.find(item => item.sessionId.toLowerCase() === sessionId.toLowerCase())
+      if (session || !connecting) return session
+    }
+    if (side === 'antigravity') {
+      const session = antigravitySessionHeader()
+      if (session?.sessionId === sessionId) return session
+      if (!connecting) return undefined
+    }
+    throw new BridgeError('agent/session-not-found', '宿主会话名录未确认该会话。请用 discover 核对目标。', 404)
+  }
+
+  async function lifecycleCommand(kind, args) {
+    if (kind === 'agent') {
+      const problem = argumentError(AGENT_SCHEMA, args)
+      if (problem) throw new BridgeError('request/bad-request', problem)
+    }
+    if (!upstreamHub) return lifecycle.command(kind, args)
+    return upstream(`v2/${kind}`, args)
+  }
+
+  function transportAccess(taskId) {
+    if (upstreamHub) return upstream('v2/transport/access', { transportTaskId: taskId })
+    return {
+      legacyArchived: lifecycle.isTransportClosed(taskId, { legacyAccess: true }),
+      antigravity: lifecycle.isAntigravityTransport(taskId),
+    }
+  }
+
   /* ── task records ─────────────────────────────────────────────────── */
 
-  function createTask({ sessionId, cwd, title, status, summary, refs, baselineSeq, replyThreadId, replyRequired = true, direction = 'codex->dsh' }) {
+  function createTask({ sessionId, cwd, title, status, summary, refs, baselineSeq, replyThreadId, lifecycleHeader, replyRequired = true, direction = 'codex->dsh' }) {
     const taskId = `tsk_${randomUUID().replace(/-/gu, '').slice(0, 10)}`
     const now = isoNow()
     const task = {
@@ -115,7 +298,9 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
       error: null,
       waiters: new Set(),
       timer: undefined,
-      marker: taskId,
+      marker: lifecycleHeader
+        ? `[Agent Bridge ${lifecycleHeader.taskId} revision=${lifecycleHeader.revision} event=${lifecycleHeader.event} `
+        : taskId,
     }
     task.timer = setTimeout(() => {
       if (TERMINAL.has(task.state)) return
@@ -127,6 +312,7 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
       task.updatedAt = isoNow()
       settleWaiters(task)
       persist()
+      void reportDshFailure(task)
     }, taskTimeoutMs)
     task.timer.unref?.()
     tasks.set(taskId, task)
@@ -139,8 +325,8 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
     return task
   }
 
-  function publicTask(task) {
-    return legacyResultView(task,lifecycle.isTransportClosed(task.taskId))
+  async function publicTask(task) {
+    return legacyResultView(task, (await transportAccess(task.taskId)).legacyArchived)
   }
 
   function settleWaiters(task) {
@@ -177,6 +363,7 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
 
   async function restore() {
     const stored = await store.readTasks()
+    const interrupted = []
     for (const record of stored) {
       if (record === null || typeof record !== 'object' || typeof record.taskId !== 'string') continue
       const state = TERMINAL.has(record.state) ? record.state : 'error'
@@ -194,7 +381,13 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
               : { code: 'dsh/interrupted', message: 'DSH 宿主重启，任务状态未知' },
       }
       tasks.set(task.taskId, task)
+      if (!TERMINAL.has(record.state)) {
+        task.updatedAt = isoNow()
+        interrupted.push(task)
+      }
     }
+    if (interrupted.length) persist()
+    for (const task of interrupted) void reportDshFailure(task)
     if (tasks.size > 0) log.info(`agent-bridge: restored ${tasks.size} task record(s)`)
   }
 
@@ -323,8 +516,10 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
         }
         settleWaiters(task)
         persist()
+        if (task.state === 'error') void reportDshFailure(task)
+        else if (task.state === 'done') void reportDshStopped(task)
         void store.audit({
-          direction: 'codex->dsh',
+          direction: task.direction,
           taskId: task.taskId,
           sessionId: task.sessionId,
           state: task.state,
@@ -370,7 +565,7 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
   /* ── sessions ─────────────────────────────────────────────────────── */
 
   async function listSessions() {
-    const result = await ctx.sessionController.list({})
+    const result = await ctx.sessionController?.list?.({})
     const items = Array.isArray(result) ? result : Array.isArray(result?.items) ? result.items : []
     return items.filter((item) => item !== null && typeof item === 'object')
   }
@@ -395,11 +590,11 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
   }
 
   function publicSession(item) {
-    const id = asString(item.sessionId) ?? asString(item.id) ?? asString(item.id?.sessionId)
+    const id = asString(item.sessionId) ?? asString(item.id) ?? asString(item.id?.sessionId) ?? asString(item.session?.id)
     return {
       sessionId: id,
       id,
-      title: asString(item.title) ?? asString(item.header?.title) ?? '',
+      title: asString(item.title) ?? asString(item.session?.title) ?? asString(item.header?.title) ?? '',
       cwd: asString(item.cwd) ?? '',
       running: item.running === true,
       blank: item.blank === true,
@@ -409,7 +604,7 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
   }
 
   async function pickSession(explicitId) {
-    const items = await listSessions()
+    const items = (await listSessions()).map(publicSession)
     const usable = items.filter((item) => item.agentAvailable !== false && item.blank !== true)
     if (explicitId !== undefined) {
       const wanted = canonicalId(explicitId)
@@ -433,7 +628,8 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
 
   /* ── Codex → DSH ──────────────────────────────────────────────────── */
 
-  function formatInjection({ taskId, status, title, summary, refs, replyThreadId, replyRequired }) {
+  function formatInjection({ taskId, status, title, summary, refs, replyThreadId, replyRequired, lifecycleHeader }) {
+    if (lifecycleHeader) return summary
     const lines = [`📨 [Codex → DSH] ${status} ｜ ${title}`]
     if (summary.length > 0) lines.push(clip(summary, MAX_SUMMARY))
     if (refs.length > 0) lines.push(`refs: ${refs.join(' ; ')}`)
@@ -446,11 +642,12 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
     const summary = asString(input?.summary) ?? ''
     if (summary.length > MAX_SUMMARY) throw new BridgeError('request/too-large', `任务正文长度 ${summary.length} 字符，当前上限 ${MAX_SUMMARY} 字符；请缩短或提供文件引用；未发送`, 413)
     const replyRequired = input?.replyRequired !== false
-    const marker = /^\[Agent Bridge Reply-To: codex ([0-9a-f-]{36})\]$/imu.exec(input?.summary ?? '')?.[1]
+    const lifecycleHeader = options.lifecycleHeader
+    const marker = lifecycleHeader ? undefined : /^\[Agent Bridge Reply-To: codex ([0-9a-f-]{36})\]$/imu.exec(input?.summary ?? '')?.[1]
     const explicit = asString(input?.replyThreadId)
     if (marker && explicit && marker.toLowerCase() !== explicit.toLowerCase()) throw new BridgeError('reply/address-conflict','回信目标字段与显式Reply-To标记冲突',400)
     const replyThreadId = explicit ?? marker
-    if (replyRequired && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(replyThreadId ?? '')) throw new BridgeError('reply/address-required','必须提供当前真实Codex thread UUID作为replyThreadId，或在summary中提供显式[Agent Bridge Reply-To: codex <UUID>]标记；不能使用PID或猜最新会话',400)
+    if (replyRequired && !lifecycleHeader && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(replyThreadId ?? '')) throw new BridgeError('reply/address-required','必须提供当前真实Codex thread UUID作为replyThreadId，或在summary中提供显式[Agent Bridge Reply-To: codex <UUID>]标记；不能使用PID或猜最新会话',400)
     const requestId = asString(input?.requestId)
     if (requestId !== undefined && requestIds.has(requestId)) {
       const existing = tasks.get(requestIds.get(requestId))
@@ -483,11 +680,12 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
       refs,
       baselineSeq,
       replyThreadId,
+      lifecycleHeader,
       replyRequired,
       direction: options.direction ?? 'codex->dsh',
     })
     follower.tasks.set(task.taskId, task)
-    const text = formatInjection({ taskId: task.taskId, status, title, summary, refs, replyThreadId, replyRequired })
+    const text = formatInjection({ taskId: task.taskId, status, title, summary, refs, replyThreadId, replyRequired, lifecycleHeader })
     try {
       await injectPrompt(session.sessionId, task.taskId, mode, text, options.signal)
     } catch (error) {      task.state = 'error'
@@ -502,7 +700,7 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
     if (requestId !== undefined) requestIds.set(requestId, task.taskId)
     persist()
     void store.audit({
-      direction: 'codex->dsh',
+      direction: task.direction,
       taskId: task.taskId,
       sessionId: session.sessionId,
       status,
@@ -545,7 +743,8 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
   }
 
   function requireTask(taskId) {
-    const task = tasks.get(taskId)
+    const record = tasks.get(taskId)
+    const task = record?.direction === 'antigravity->dsh' ? undefined : record
     if (task === undefined) throw new BridgeError('not-found', `任务不存在：${taskId}`, 404)
     return task
   }
@@ -584,6 +783,7 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
   /* ── HTTP plumbing ────────────────────────────────────────────────── */
 
   function updateEndpoint(host) {
+    if (standalone || upstreamHub || !publishOnRequest) return
     if (typeof host !== 'string' || !/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/u.test(host)) return
     const baseUrl = `http://${host}${prefix}`
     if (endpointWritten === baseUrl) return
@@ -598,6 +798,13 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
         updatedAt: isoNow(),
       })
       .catch((error) => log.warn(`agent-bridge: could not write endpoint.json: ${String(error)}`))
+  }
+
+  function requireLoopback(req) {
+    const address = req.socket?.remoteAddress
+    if (address && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address)) {
+      throw new BridgeError('auth/not-loopback', '此桥接端点只接受本机请求', 403)
+    }
   }
 
   function authorized(req) {
@@ -643,7 +850,7 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
   }
 
   function sendJson(res, status, payload) {
-    if (res.writableEnded) return
+    if (res.writableEnded || res.destroyed) return
     const body = JSON.stringify(payload)
     res.writeHead(status, {
       'content-type': 'application/json; charset=utf-8',
@@ -668,7 +875,10 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
     if (codexRef.client === null || codexRef.client === undefined) {
       return { available: false, error: codexRef.error ?? 'codex-client-unavailable' }
     }
-    return { available: true, bin: codexRef.client.binPath ?? codexRef.binPath ?? null }
+    if (standalone && codexRef.client.available === false) {
+      return { available: false, error: 'codex/cli-not-found' }
+    }
+    return { available: true, bin: codexRef.client.binPath ?? codexRef.client.codexBin ?? codexRef.binPath ?? null }
   }
 
   async function healthValue() {
@@ -677,38 +887,158 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
     return {
       version,
       protocol: 1,
-      readPolicy: 'push-only-until-closed',
+      ...(standalone && { hubMode: 'standalone' }),
+      readPolicy: 'open-local',
+      supportedSides: SUPPORTED_SIDES,
       workspaceRoot,
       dsh: {
+        ...(standalone && { available: Boolean(dshPeer) }),
         sessions: sessions.length,
         running: sessions.filter((item) => item.running === true).length,
       },
       codex: codexStatus(),
+      antigravity: { available: !disposed, pendingInbox: antigravityClient.pendingCount() },
       toolRegistrationErrors: {
         codexTools: codexRef.toolRegistrationErrors?.codexTools ?? null,
         lifecycleTools: codexRef.toolRegistrationErrors?.lifecycleTools ?? null,
       },
-      tasks: { open, total: tasks.size },
+      tasks: standalone ? lifecycle.taskCounts() : { open, total: tasks.size },
     }
+  }
+
+  async function inboxValue(args, res) {
+    if (upstreamHub) return upstream('v2/inbox', args)
+    const problem = argumentError(INBOX_SCHEMA, args)
+    if (problem) throw new BridgeError('request/bad-request', problem)
+    const actor = lifecycle.verifyAgent(args.actorId, args.agentKey)
+    if (actor.side !== 'antigravity') throw new BridgeError('inbox/forbidden', '此收件箱仅供已注册的 Antigravity 接收方使用', 403)
+    const opts = { actorId: actor.id, limit: args.limit }
+    if (args.action === 'list') return { messages: antigravityClient.list(opts) }
+    if (args.action === 'ack') {
+      if (!args.messageId?.trim()) throw new BridgeError('request/bad-request', 'ack 需要 messageId')
+      return antigravityClient.ack({ actorId: actor.id, messageId: args.messageId })
+    }
+    const controller = new AbortController()
+    const disconnect = () => controller.abort()
+    res.once('close', disconnect)
+    if (res.destroyed) disconnect()
+    try {
+      return { messages: await antigravityClient.wait({ ...opts, waitMs: args.waitMs, signal: controller.signal }) }
+    } finally {
+      res.off('close', disconnect)
+    }
+  }
+
+  async function alertValue(req) {
+    requireLoopback(req)
+    const args = await readBody(req)
+    const fields = ['taskId', 'transportTaskId', 'errorCode', 'actorId', 'agentKey']
+    const identifiers = [args.taskId, args.transportTaskId].filter(id => id !== undefined)
+    if (Object.keys(args).some(key => !fields.includes(key) || typeof args[key] !== 'string') ||
+        !identifiers.length || identifiers.some(id => !id.trim() || id.length > 200)) {
+      throw new BridgeError('request/bad-request', '告警仅接受任务编号、错误码及可选身份凭据')
+    }
+    if (req.headers?.authorization !== undefined || (!args.actorId && !args.agentKey)) {
+      authorized(req)
+    }
+    if ((args.actorId !== undefined || args.agentKey !== undefined) && (!args.actorId || !args.agentKey)) {
+      throw new BridgeError('agent/unauthorized', '需要 actorId 和 agentKey', 403)
+    }
+    return upstreamHub
+      ? upstream('v2/alert', args)
+      : (args.errorCode === 'target/stopped' ? lifecycle.reportTargetStopped(args) : lifecycle.reportFailure(args))
+  }
+
+  function registerDshPeer(args) {
+    if (args.action === 'unregister') {
+      if (dshPeer?.deliveryEndpoint === args.deliveryEndpoint) dshPeer = undefined
+      return { available: Boolean(dshPeer) }
+    }
+    const deliveryEndpoint = loopbackHttpUrl(args.deliveryEndpoint)
+    const statusEndpoint = args.statusEndpoint === undefined ? undefined : loopbackHttpUrl(args.statusEndpoint)
+    const bridgeEndpoint = args.bridgeEndpoint === undefined ? undefined : loopbackHttpUrl(args.bridgeEndpoint)
+    if (!deliveryEndpoint || (args.statusEndpoint !== undefined && !statusEndpoint) ||
+        (args.bridgeEndpoint !== undefined && (!bridgeEndpoint || !bridgeEndpoint.pathname.endsWith('/')))) {
+      throw new BridgeError('dsh/invalid-endpoint', 'DeepSeek peer 需要本机回环 HTTP deliveryEndpoint')
+    }
+    dshPeer = { deliveryEndpoint: deliveryEndpoint.href, statusEndpoint, bridgeEndpoint }
+    return { available: true }
   }
 
   async function handle(req, res) {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const method = req.method ?? 'GET'
-    const route = url.pathname.slice(prefix.length) || '/'
-    updateEndpoint(req.headers?.host)
+    const route = prefix === '/' ? url.pathname : url.pathname.slice(prefix.length) || '/'
     try {
+      if (prefix !== '/' && url.pathname !== prefix && !url.pathname.startsWith(prefix + '/')) {
+        throw new BridgeError('request/unsupported', '不是 agent-bridge 端点', 404)
+      }
+      updateEndpoint(req.headers?.host)
       if (method === 'GET' && route === '/ping') {
-        sendValue(res, { protocol: 1, pid: process.pid })
+        sendValue(res, { protocol: 1, pid: process.pid, ...(standalone && { hubMode: 'standalone' }) })
+        return
+      }
+      if (method === 'POST' && route === '/v2/alert') {
+        sendValue(res, await alertValue(req))
         return
       }
       authorized(req)
       if (method === 'POST' && (route === '/v2/agent' || route === '/v2/task')) {
-        sendValue(res, await lifecycle.command(route.endsWith('/agent') ? 'agent' : 'task', await readBody(req)))
+        if (route === '/v2/agent') requireLoopback(req)
+        sendValue(res, await lifecycleCommand(route.endsWith('/agent') ? 'agent' : 'task', await readBody(req)))
+        return
+      }
+      if (method === 'POST' && route === '/v2/inbox') {
+        sendValue(res, await inboxValue(await readBody(req), res))
+        return
+      }
+      if (method === 'POST' && route === '/v2/transport/access') {
+        const { transportTaskId } = await readBody(req)
+        sendValue(res, await transportAccess(transportTaskId))
+        return
+      }
+      if (standalone && method === 'POST' && route === '/v2/peer/dsh') {
+        sendValue(res, registerDshPeer(await readBody(req)))
+        return
+      }
+      if (upstreamHub && method === 'POST' && route === '/v2/peer/dsh/deliver') {
+        const input = await readBody(req)
+        const { header } = input
+        if (!header || typeof input.sessionId !== 'string' || typeof header.event !== 'string' ||
+            (input.replyRequired !== false && !SUPPORTED_SIDES.includes(header.side))) {
+          throw new BridgeError('request/bad-request', '缺少 DeepSeek peer 投递字段')
+        }
+        sendValue(res, await sendTask(input, { lifecycleHeader: header, direction: `${header.side}->dsh` }))
+        return
+      }
+      if (upstreamHub && method === 'POST' && route === '/v2/peer/dsh/status') {
+        const { transportTaskId } = await readBody(req)
+        const task = tasks.get(transportTaskId)
+        if (!task) throw new BridgeError('not-found', 'DeepSeek peer 找不到传输任务', 404)
+        sendValue(res, legacyResultView(task, false))
+        return
+      }
+      if (upstreamHub && method === 'POST' && route === '/v2/peer/dsh/session') {
+        requireLoopback(req)
+        const { sessionId, requireAvailable } = await readBody(req)
+        if (typeof sessionId !== 'string' || !sessionId.trim()) throw new BridgeError('request/bad-request', '需要 sessionId')
+        sendValue(res, { available: true, ...await validateDshSession(sessionId, requireAvailable === true) })
+        return
+      }
+      if (upstreamHub && method === 'GET' && route === '/v2/peer/dsh/sessions') {
+        requireLoopback(req)
+        sendValue(res, { sessions: await dshSessionHeaders() })
         return
       }
       if (method === 'GET' && route === '/health') {
         sendValue(res, await healthValue())
+        return
+      }
+      if (dshPeer?.bridgeEndpoint && /^\/(?:sessions\/?|tasks(?:\/(?:[^/]+)(?:\/wait)?|\/)?)$/u.test(route) &&
+          (method === 'GET' || method === 'POST')) {
+        const body = method === 'POST' ? await readBody(req) : undefined
+        const peerRoute = new URL(route.slice(1) + url.search, dshPeer.bridgeEndpoint)
+        sendValue(res, await loopbackJson(peerRoute, { token: store.token(), body, timeoutMs: maxWaitMs + 5000 }))
         return
       }
       if (method === 'GET' && (route === '/sessions' || route === '/sessions/')) {
@@ -723,10 +1053,10 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
       }
       if (method === 'GET' && (route === '/tasks' || route === '/tasks/')) {        const limit = clampNumber(url.searchParams.get('limit'), 1, 100, 20)
         const items = [...tasks.values()]
+          .filter(task => task.direction !== 'antigravity->dsh')
           .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
           .slice(0, limit)
-          .map(publicTask)
-        sendValue(res, { tasks: items })
+        sendValue(res, { tasks: await Promise.all(items.map(publicTask)) })
         return
       }
       if (method === 'POST' && route === '/tasks/send') {
@@ -757,7 +1087,7 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
       }
       const single = /^\/tasks\/([^/]+)$/u.exec(route)
       if (single !== null && method === 'GET') {
-        sendValue(res, publicTask(requireTask(decodeURIComponent(single[1]))))
+        sendValue(res, await publicTask(requireTask(decodeURIComponent(single[1]))))
         return
       }
       const wait = /^\/tasks\/([^/]+)\/wait$/u.exec(route)
@@ -774,13 +1104,19 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
 
   async function init() {
     await store.init()
-    await restore()
-    await lifecycle.init()
+    if (!upstreamHub) {
+      await antigravityClient.init()
+      await lifecycle.init()
+    }
+    if (!standalone) await restore()
     log.info(`agent-bridge: state at ${store.dir}`)
   }
 
   function dispose() {
     disposed = true
+    removeCodexErrorListener?.()
+    removeCodexDoneListener?.()
+    antigravityClient.dispose()
     for (const sessionId of [...followers.keys()]) dropFollower(sessionId)
     for (const task of tasks.values()) {
       if (task.timer !== undefined) clearTimeout(task.timer)
@@ -795,7 +1131,14 @@ export function createBridgeServer({ ctx, store, config, codexRef, logger = cons
     handle,
     dispose,
     sendTask,
-    lifecycle,
+    lifecycle: { ...lifecycle, command: lifecycleCommand },
+    transportAccess,
+    watchCodexClient,
+    disableRequestDiscovery() { publishOnRequest = false },
+    attachStandalone(baseUrl) {
+      upstreamHub = new URL(baseUrl)
+      if (!upstreamHub.pathname.endsWith('/')) upstreamHub.pathname += '/'
+    },
     publicSession,
     listSessions,
     healthValue,

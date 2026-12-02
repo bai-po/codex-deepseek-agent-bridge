@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Agent 桥",
-    "description": "DeepSeek Harness 与 Codex 双向任务桥：Codex 的 agent 可以把任务发进当前 DSH 会话，DSH 的 agent 也能把任务发给既有的 Codex 会话并取回结果。"
+    "title": "Agent Bridge（三端任务桥）",
+    "description": "把本机的 Codex（GPT）、DeepSeek Harness 与 Antigravity（Gemini）连成协作小队：按真实会话标题授权自动打通，支持独立中枢自启、同机互看进度、目标停下自动提醒与受阻防无限回滚熔断。"
   }
 }

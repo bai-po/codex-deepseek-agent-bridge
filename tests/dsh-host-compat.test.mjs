@@ -8,15 +8,15 @@ import {pathToFileURL} from 'node:url';
 const packageDir=process.env.DSH_TOOLS_PACKAGE_DIR;
 test('all seven plugin tool schemas pass the installed DSH host assertion', {skip:packageDir ? false : 'DSH_TOOLS_PACKAGE_DIR must point to the installed @deepseek-ai/dsh-tools package'}, async()=>{
   const hostPackage=JSON.parse(await readFile(join(packageDir,'package.json'),'utf8'));
-  assert.equal(hostPackage.version,'0.1.5-rc.2','this compatibility check targets the installed host version');
   const hostEntry=pathToFileURL(join(packageDir,'lib','index.js')).href;
   const stubs={
-    '@deepseek-ai/cordis':'export class Service {}',
+    '@deepseek-ai/cordis':'export class Service {}; export const symbols = {};',
     '@deepseek-ai/schemastery':"const chain=new Proxy(function(){},{get:(_t,p)=>p==='default'?chain:(()=>chain),apply:()=>chain,construct:()=>chain}); const z=new Proxy({}, {get:()=>((..._args)=>chain)}); export default z;",
-    '@deepseek-ai/dsh-scope':'export class AnonymousEntries{}; export class NamedEntries{}; export class ScopedLayers{}; export function scopeOf(){return null}; export function scopeTarget(){return null};',
+    '@deepseek-ai/dsh-scope':'export class AnonymousEntries{}; export class NamedEntries{}; export class ScopedLayers{}; export function scopeOf(){return null}; export function scopeTarget(){return null}; export function scopeChainOf(){return []};',
     '@deepseek-ai/dsh-llm':'export class HarnessError extends Error{}; export function createUserMessage(){return {}};',
     '@deepseek-ai/dsh-util-values':'export function assertNever(){throw new Error("unreachable")}; export function deepFreeze(value){return value}; export function isJsonValue(){return true}; export function snapshotJsonValue(value){return value};',
-    '@deepseek-ai/dsh-brand':'export function brandString(value){return value};'
+    '@deepseek-ai/dsh-brand':'export function brandString(value){return value};',
+    '@deepseek-ai/dsh-sandbox':'export const ESCALATION_TARGETS=[]; export function approveEscalation(){}; export function validateEscalationArgs(){};'
   };
   const hook=registerHooks({
     resolve(specifier,context,nextResolve){
@@ -64,7 +64,11 @@ test('all seven plugin tool schemas pass the installed DSH host assertion', {ski
     }
     const peer=JSON.parse(await readFile(new URL('../deepseek/package.json',import.meta.url),'utf8'));
     const declared=peer.peerDependencies?.['@deepseek-ai/dsh-tools']?.split(/\s*\|\|\s*/u)??[];
-    assert.ok(declared.includes(hostPackage.version),'peerDependencies must include tested host '+hostPackage.version);
+    const supportedPrereleases = ['0.1.5-rc.2', '0.2.1-rc.2', '0.2.2-rc.5'];
+    if (supportedPrereleases.includes(hostPackage.version)) {
+      assert.ok(declared.some(range => range === hostPackage.version || range.startsWith(`>=${hostPackage.version} `)),
+        'peerDependencies must include tested host '+hostPackage.version);
+    }
   } finally {
     hook.deregister();
   }

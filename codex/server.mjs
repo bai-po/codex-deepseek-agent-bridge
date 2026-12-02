@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import {legacyResultView,taskResultView} from './lib/read-policy.mjs';
+import {AGENT_SCHEMA,TASK_SCHEMA,agentToolArgs,argumentError} from './lib/contracts.mjs';
 /**
- * deepseek-bridge MCP server (Codex side of the local Agent Bridge)
+ * Codex MCP adapter for the local Tri-Party Agent Bridge.
  *
  * Zero-dependency Node ESM (>= 22). Transport: newline-delimited JSON-RPC 2.0 on
  * stdio (no LSP Content-Length framing). Every tool call is a pure HTTP request to
  * the loopback Agent Bridge service exposed by the DeepSeek Harness (DSH) plugin.
  *
- * Wire contract: agent-bridge/docs/protocol.md
+ * Wire contract: ../core/contracts.mjs
  *   discovery  %USERPROFILE%\.dsh\agent-bridge\endpoint.json  (or DSH_AGENT_BRIDGE_HOME)
  *   auth       Authorization: Bearer <token from tokenPath>
  *   envelope   {"ok":true,"value":<T>} | {"ok":false,"error":{"code","message"}}
@@ -19,7 +20,7 @@ import {legacyResultView,taskResultView} from './lib/read-policy.mjs';
 
 import { createInterface } from "node:readline";
 import { request as httpRequest } from "node:http";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -67,6 +68,7 @@ function badRequest(message, details) {
 /* ---------------------------------------------------------------- discovery */
 
 function dshBridgeHome() {
+  if (process.env.AGENT_BRIDGE_HOME) return path.resolve(process.env.AGENT_BRIDGE_HOME);
   if (process.env.DSH_AGENT_BRIDGE_HOME) return path.resolve(process.env.DSH_AGENT_BRIDGE_HOME);
   return path.join(os.homedir(), ".dsh", "agent-bridge");
 }
@@ -86,6 +88,12 @@ function isLoopbackHost(hostname) {
  * Throws BridgeError("bridge/not-ready" | "bridge/endpoint-*" | "bridge/token-*").
  */
 async function loadBridge() {
+  if (process.env.AGENT_BRIDGE_AUTOSTART !== "1") return readBridge();
+  const { loadWithStandaloneHub } = await import('./lib/hub/ensure-hub.mjs');
+  return loadWithStandaloneHub(readBridge, bridge => httpJson(bridge, "GET", "ping", undefined, PING_TIMEOUT_MS));
+}
+
+async function readBridge() {
   const home = dshBridgeHome();
   const endpointPath = path.join(home, "endpoint.json");
 
@@ -364,6 +372,8 @@ async function toolDeepseekStatus(args) {
       result.health = health;
       result.dsh = health.dsh ?? null;
       result.codex = health.codex ?? null;
+      result.antigravity = health.antigravity ?? null;
+      result.supportedSides = health.supportedSides ?? null;
       result.tasks = health.tasks ?? null;
       if (typeof health.workspaceRoot === "string") result.workspaceRoot = health.workspaceRoot;
     }
@@ -554,143 +564,75 @@ const TOOLS = [
 ];
 
 
-const AGENT_SCHEMA = {
-  "type": "object",
-  "properties": {
-    "agentKey": { "type": "string", "description": "Private capability returned once on first registration. Keep locally; never send to the other agent or commit to a repository." },
-    "action": {
-      "type": "string",
-      "enum": [
-        "register",
-        "list",
-        "get"
-      ]
-    },
-    "sessionId": {
-      "type": "string",
-      "description": "Actual current host session ID; Codex uses its thread UUID, DeepSeek uses sessionController ID. Never guess latest."
-    },
-    "agentId": {
-      "type": "string"
-    },
-    "alias": {
-      "type": "string"
-    }
-  },
-  "required": [
-    "action"
-  ],
-  "additionalProperties": false
-};
-const TASK_SCHEMA = {
-  "type": "object",
-  "properties": {
-    "agentKey": { "type": "string", "description": "Private capability returned once on first registration. Keep locally; never send to the other agent or commit to a repository." },
-    "action": {
-      "type": "string",
-      "enum": [
-        "create",
-        "list",
-        "get",
-        "edit",
-        "delete",
-        "restore",
-        "send",
-        "refresh",
-        "correct",
-        "complete",
-        "confirm",
-        "close",
-        "reopen",
-        "import"
-      ]
-    },
-    "actorId": {
-      "type": "string"
-    },
-    "recipientId": {
-      "type": "string"
-    },
-    "taskId": {
-      "type": "string"
-    },
-    "expectedRevision": {
-      "type": "integer"
-    },
-    "requestId": {
-      "type": "string"
-    },
-    "title": {
-      "type": "string"
-    },
-    "content": {
-      "type": "string"
-    },
-    "evidence": {
-      "type": "string"
-    },
-    "verdict": {
-      "type": "string",
-      "enum": [
-        "accepted",
-        "rejected"
-      ]
-    },
-    "reason": {
-      "type": "string"
-    },
-    "includeDeleted": {
-      "type": "boolean"
-    },
-    "legacyTaskId": {
-      "type": "string"
-    },
-    "legacyDirection": {
-      "type": "string",
-      "enum": [
-        "codex-to-deepseek",
-        "deepseek-to-codex"
-      ]
-    }
-  },
-  "required": [
-    "action"
-  ],
-  "additionalProperties": false
-};
 function validateV2(args, schema) {
-  if (!args || typeof args !== "object" || Array.isArray(args)) throw badRequest("Arguments must be an object");
-  for (const key of schema.required) if (args[key] === undefined) throw badRequest(key + " is required");
-  for (const [key, value] of Object.entries(args)) {
-    const field = schema.properties[key];
-    if (!field) throw badRequest("Unknown argument: " + key);
-    const validType = field.type === "integer" ? Number.isInteger(value) : typeof value === field.type;
-    if (!validType || (field.enum && !field.enum.includes(value)) || (field.minimum !== undefined && value < field.minimum)) throw badRequest("Invalid argument: " + key);
+  const problem = argumentError(schema, args);
+  if (problem) throw badRequest(problem);
+}
+function keyCachePath() {
+  return path.join(dshBridgeHome(), "agent-keys.json");
+}
+
+async function readCachedKey(agentId) {
+  if (!agentId) return undefined;
+  try {
+    const map = JSON.parse(await readFile(keyCachePath(), "utf8"));
+    return typeof map?.[agentId] === "string" && map[agentId] ? map[agentId] : undefined;
+  } catch {
+    return undefined;
   }
 }
+
+async function saveCachedKey(agentId, agentKey) {
+  if (!agentId || !agentKey) return;
+  try {
+    const file = keyCachePath();
+    let map = {};
+    try { map = JSON.parse(await readFile(file, "utf8")); } catch { map = {}; }
+    if (!map || typeof map !== "object" || Array.isArray(map)) map = {};
+    map[agentId] = agentKey;
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify(map, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  } catch {
+    /* best-effort local key cache */
+  }
+}
+
 async function toolBridgeAgent(args) {
   validateV2(args, AGENT_SCHEMA);
-  if (args.action === "register" && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(args.sessionId || "")) throw badRequest("register requires the actual Codex thread UUID as sessionId");
-  return await httpJson(await loadBridge(), "POST", "v2/agent", { ...args, side: "codex" });
+  const input = agentToolArgs(args, 'codex');
+  if (['register', 'claim'].includes(input.action)) {
+    const hostSessionId = process.env.CODEX_THREAD_ID?.trim();
+    if (input.action === 'claim') input.sessionId ??= hostSessionId;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.sessionId || '')) {
+      throw badRequest(`${input.action} requires the actual current Codex thread UUID as sessionId`);
+    }
+    if (hostSessionId && hostSessionId.toLowerCase() !== input.sessionId.toLowerCase()) {
+      throw new BridgeError('agent/unauthorized', 'Use the current Codex thread to register or claim its identity.');
+    }
+  }
+  const result = await httpJson(await loadBridge(), 'POST', 'v2/agent', input);
+  if (result?.id && result?.agentKey) await saveCachedKey(result.id, result.agentKey);
+  return result;
 }
 async function toolBridgeTask(args) {
   validateV2(args, TASK_SCHEMA);
   // Service owns action-specific required fields, identity, state and revision validation.
   const bridge = await loadBridge();
   await requirePushOnlyService(bridge);
-  const value = await httpJson(bridge, "POST", "v2/task", { ...args, side: "codex" });
+  const agentKey = args.agentKey || await readCachedKey(args.actorId);
+  const value = await httpJson(bridge, "POST", "v2/task", { ...args, ...(agentKey !== undefined && { agentKey }), side: "codex" });
   return taskResultView(value, args.actorId);
 }
 async function requirePushOnlyService(bridge) {
   const health = await httpJson(bridge, "GET", "health");
-  if (health?.readPolicy !== 'push-only-until-closed') throw new BridgeError('bridge/upgrade-required', '当前服务不支持未闭环正文保护；未请求任务内容。请升级并核对实际加载版本，等待对方主动发送消息，不改读报告。');
+  if (!['open-local', 'push-only-until-closed'].includes(health?.readPolicy)) throw new BridgeError('bridge/upgrade-required', '当前服务版本不兼容，请升级 Agent Bridge 中枢。');
 }
 async function toolBridgeManual() {
   return { uri: "bridge://manual", text: await readFile(fileURLToPath(new URL("./MANUAL.md", import.meta.url)), "utf8") };
 }
 TOOLS.push(
- { name: "bridge_agent", title: "Bridge agent identity", description: "Register/list/get persistent routing identities. Caller must supply the actual current Codex thread UUID; this is not authenticated host session identity. Never guess latest. First registration returns agentKey once: keep it private locally, never send it to the other agent or write it to a repository. Existing alias changes require agentKey. Side is codex.", inputSchema: AGENT_SCHEMA },
- { name: "bridge_task", title: "Bridge task lifecycle", description: "Create/list/get/edit/delete/restore/send/refresh/correct/complete/confirm/close/reopen/import through authenticated HTTP. Open outputs omit peer content and evidence; never pull peer reports from files or transcripts. Wait for an actively pushed message; done is not closure. Every bridge_task action requires actorId and its private agentKey; keep the key locally, never send it to another agent or commit it. Deleting a bridge record is recoverable and does not retract delivered content or cancel recipient work. Sent content needs an explicit correct revision. Close only after bilateral confirmation; the closure notice uses replyRequired=false and must not receive subsequent automatic replies. Action-specific fields, ownership and expectedRevision are checked at runtime by the lifecycle service.", inputSchema: TASK_SCHEMA },
+ { name: "bridge_agent", title: "Bridge agent identity", description: "Discover session titles, list/get existing routes, and connect an unregistered target only after the user approves it. Register or claim with your actual current Codex thread UUID. Keep the one-time agentKey private.", inputSchema: AGENT_SCHEMA },
+ { name: "bridge_task", title: "Bridge task lifecycle", description: "Create/list/get/edit/delete/restore/send/refresh/correct/complete/confirm/close/reopen/import. Actively send to a registered DeepSeek (DS-) or Antigravity (AG-) recipient. Open outputs hide peer content and evidence. Every action requires your actorId and private agentKey. Sent content requires an explicit correction. Both parties confirm the same revision before closure. The single replyRequired=false notice needs no reply. The hub validates action-specific fields, ownership and expectedRevision.", inputSchema: TASK_SCHEMA },
  { name: "bridge_manual", title: "Bridge manual", description: "Read packaged Codex manual, also available as bridge://manual.", inputSchema: { type: "object", properties: {}, additionalProperties: false } }
 );
 
@@ -737,9 +679,10 @@ function handleInitialize(params) {
       version: SERVER_VERSION,
     },
     instructions:
-      "DeepSeek Bridge relays tasks between Codex and a local DeepSeek Harness (DSH) agent over loopback HTTP. " +
-      "Use deepseek_task to hand work to DSH, deepseek_result to collect the answer, deepseek_status to diagnose the link. " +
-      "The two agents do not share conversation history: always make task summaries self-contained.",
+      "Agent Bridge connects local Codex, DeepSeek Harness and Antigravity agents over loopback HTTP. " +
+      "Discover the real session title with bridge_agent before routing. For an unregistered session ask for the user's approval, then connect with userAuthorized:true and send with bridge_task. Only the receiving session can claim its private key. " +
+      "In replies to the user, use displayName and focus on the task, outcome and next step. Leave taskId, agentId, sessionId, eventId, requestId, transportTaskId and raw receipts in tools unless needed for an error, delivery incident, troubleshooting or an explicit request. Use deepseek_status to diagnose the hub. " +
+      "Read bridge://manual for the shared rules: self-contained tasks, structured protocol, and evidence-based correction. Before bilateral closure, only actively pushed peer messages provide their content.",
   };
 }
 
@@ -817,6 +760,9 @@ async function handleMessage(message) {
         return;
       case "resources/list":
         sendResult(id, { resources: [{ uri: "bridge://manual", name: "Codex Agent Bridge manual", mimeType: "text/markdown" }] });
+        return;
+      case "resources/templates/list":
+        sendResult(id, { resourceTemplates: [] });
         return;
       case "resources/read": {
         if (params?.uri !== "bridge://manual") { sendError(id, -32602, "Unknown resource URI"); return; }

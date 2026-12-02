@@ -35,17 +35,16 @@ export function registerTools(ctx, deps) {
 
   const replyPathOf = (taskId) => join(store.dir, 'codex-tasks', taskId, 'reply.txt')
 
-  const describeResult = (value) => {
-    const lines = [`taskId: ${value.taskId}`, `state: ${value.state}`, `thread: ${value.threadId}`]
+  const describeResult = (args, value) => {
+    const name = value.title ?? args.title ?? 'Codex 任务'
+    const lines = [`【${name}】${value.state}`]
     if (value.reply !== undefined && value.reply !== null && value.reply.length > 0) {
       lines.push('', '--- Codex 回复 ---', clip(value.reply, MAX_TOOL_REPLY))
-      lines.push('', `完整回复文件: ${value.replyPath}`)
+      if (value.replyPath) lines.push(`完整回复文件: ${value.replyPath}`)
     }
-    if (value.turnEnd !== undefined && value.turnEnd !== null) {
-      lines.push(`turn: ${JSON.stringify(value.turnEnd)}`)
-    }
-    if (typeof value.error?.code === 'string' && value.error.code.length > 0) lines.push(`error: ${value.error.code}`)
-    if (value.note !== undefined && value.note !== null) lines.push(`note: ${value.note}`)
+    if (value.error?.code) lines.push(`error: ${value.error.code}`)
+    if (value.note) lines.push(value.note)
+    if (value.taskId) lines.push(`taskId=${value.taskId}`)
     return lines.join('\n')
   }
 
@@ -96,7 +95,7 @@ export function registerTools(ctx, deps) {
           note: { type: 'string' },
         },
       },
-      render: (_args, value) => text(describeResult(value)),
+      render: (args, value) => text(describeResult(args, value)),
     },
     timeoutMs: 150000,
     async execute(args) {
@@ -146,14 +145,16 @@ export function registerTools(ctx, deps) {
           error: { type: 'object', additionalProperties: true },
         },
       },
-      render: (_args, value) => text(describeResult(value)),
+      render: (args, value) => text(describeResult(args, value)),
     },
     timeoutMs: 30000,
     async execute(args) {
       const client = requireClient()
       const taskId = typeof args?.taskId === 'string' ? args.taskId.trim() : ''
       if (taskId.length === 0) throw FAIL('request/bad-request', 'taskId 不能为空')
-      const archived = bridge.lifecycle.isTransportClosed(taskId)
+      const access = await bridge.transportAccess?.(taskId)
+      if (access?.antigravity ?? bridge.lifecycle.isAntigravityTransport?.(taskId)) throw FAIL('codex/task-not-found', '旧版 Codex 投递任务不存在')
+      const archived = access?.legacyArchived ?? bridge.lifecycle.isTransportClosed(taskId,{legacyAccess:true})
       const result = await client.status({taskId,metadataOnly:!archived})
       return legacyResultView({...result,taskId},archived)
 
@@ -195,7 +196,7 @@ export function registerTools(ctx, deps) {
       render: (_args, value) => {
         if (value.threads.length === 0) return text('没有找到 Codex 线程。')
         const rows = value.threads.map(
-          (thread) => `${thread.threadId}  ${thread.updatedAt ?? '-'}  ${thread.title ?? '(untitled)'}`,
+          (thread) => `${thread.title || '未命名会话'} · ${thread.threadId}`,
         )
         return text(rows.join('\n'))
       },
@@ -222,7 +223,7 @@ export function registerTools(ctx, deps) {
   const bridgeStatusDefinition = {
     name: 'bridge_status',
     description:
-      'Report the state of the Codex ⇄ DeepSeek Harness bridge: whether the loopback endpoint is published, whether the codex CLI is available, the workspace, and how many tasks are open. Use it to diagnose "Codex 没收到" / "DSH 没收到" before retrying.',
+      'Report the local Agent Bridge endpoint, workspace, supported sides, Codex availability, Antigravity pending inbox count and open tasks. Check the hub and target before retrying.',
     parameters: {},
     output: {
       schema: {
@@ -239,16 +240,12 @@ export function registerTools(ctx, deps) {
           routeError: { type: 'string' },
         },
       },
-      render: (_args, value) =>
-        text(
-          [
-            `endpoint: ${value.baseUrl ?? '(未写入)'}`,
-            `route: ${value.routeError ?? 'ok'}`,
-            `workspace: ${value.workspaceRoot}`,
-            `codex: ${JSON.stringify(value.codex)}`,
-            `tasks: ${JSON.stringify(value.tasks)}`,
-          ].join('\n'),
-        ),
+      render: (_args, value) => text([
+        value.routeError ? `桥接路由异常：${value.routeError}` : '桥接已加载。',
+        `Codex ${value.codex.available ? '可用' : '不可用'}${value.codex.error ? `（${value.codex.error}）` : ''}。`,
+        ...(value.antigravity ? [`Antigravity 待收消息 ${value.antigravity.pendingInbox} 条。`] : []),
+        `DeepSeek 传输任务 ${value.tasks.open} 个进行中。`,
+      ].join('\n')),
     },
     timeoutMs: 10000,
     async execute() {
@@ -258,12 +255,14 @@ export function registerTools(ctx, deps) {
       } catch {
         endpoint = undefined
       }
+      const health = await bridge.healthValue?.()
       return {
         ok: true,
         ...(endpoint?.baseUrl === undefined ? {} : { baseUrl: endpoint.baseUrl }),
         ...(endpoint?.protocol === undefined ? {} : { protocol: endpoint.protocol }),
         workspaceRoot: deps.workspaceRoot,
         codex: bridge.codexStatus(),
+        ...(health && { supportedSides: health.supportedSides, antigravity: health.antigravity, readPolicy: health.readPolicy }),
         tasks: bridge.tasksSummary(),
         ...(typeof bridge.routeError === 'string' && bridge.routeError.length > 0 ? { routeError: bridge.routeError } : {}),
       }

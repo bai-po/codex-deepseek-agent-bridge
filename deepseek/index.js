@@ -16,12 +16,13 @@
  */
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import { createStore } from './lib/store.mjs'
 import { createBridgeServer } from './lib/bridge-server.mjs'
 import { registerTools } from './lib/tools.mjs'
 import { registerLifecycleTools } from './lib/lifecycle-tools.mjs'
 import { isoNow, normalizePrefix } from './lib/util.mjs'
+import { bridgeHome, discoverHub, loopbackJson, withHubStartupLock } from './lib/loopback.mjs'
+import { loopbackHttpUrl } from './lib/contracts.mjs'
 
 export const name = 'agent-bridge'
 export const inject = ['webServer', 'sessionController', 'tools']
@@ -42,7 +43,7 @@ function resolveOrigin(ctx) {
   return undefined
 }
 
-async function loadCodexClient(config, ctx, codexRef, logger) {
+async function loadCodexClient(config, codexRef, logger) {
   try {
     const module = await import('./lib/codex-client.mjs')
     const factory = module.createCodexClient ?? module.default
@@ -67,7 +68,7 @@ async function loadCodexClient(config, ctx, codexRef, logger) {
 
 export function apply(ctx, config = {}) {
   const logger = ctx.logger ?? console
-  const stateDir = typeof config.stateDir === 'string' && config.stateDir.length > 0 ? config.stateDir : join(homedir(), '.dsh', 'agent-bridge')
+  const stateDir = typeof config.stateDir === 'string' && config.stateDir.length > 0 ? config.stateDir : bridgeHome()
   const resolvedConfig = {
     prefix: normalizePrefix(config.prefix ?? '/agent-bridge'),
     stateDir,
@@ -95,23 +96,46 @@ export function apply(ctx, config = {}) {
   })
 
   ctx.effect(() => {
-    void bridge
-      .init()
-      .then(async () => {
-        const origin = resolveOrigin(ctx)
-        if (origin !== undefined) {
+    let stopped = false
+    let unregisterPeer
+    const origin = resolveOrigin(ctx)
+    const baseUrl = origin && loopbackHttpUrl(`${origin}${resolvedConfig.prefix.replace(/\/$/u, '')}/`)
+    if (baseUrl) bridge.disableRequestDiscovery()
+    void (async () => {
+      const client = await loadCodexClient(resolvedConfig, codexRef, logger)
+      if (stopped) return
+      bridge.watchCodexClient(client)
+      if (!baseUrl) return bridge.init()
+      await withHubStartupLock(stateDir, async () => {
+        if (stopped) return
+        const current = await discoverHub(stateDir)
+        if (current?.hubMode === 'standalone') bridge.attachStandalone(current.baseUrl)
+        await bridge.init()
+        if (stopped) return
+        if (current?.hubMode === 'standalone') {
+          const discovery = new URL(current.baseUrl)
+          if (!discovery.pathname.endsWith('/')) discovery.pathname += '/'
+          const peerEndpoint = new URL('v2/peer/dsh', discovery)
+          const deliveryEndpoint = new URL('v2/peer/dsh/deliver', baseUrl).href
+          await loopbackJson(peerEndpoint, { token: store.token(), body: {
+            deliveryEndpoint, statusEndpoint: new URL('v2/peer/dsh/status', baseUrl).href, bridgeEndpoint: baseUrl.href,
+          } })
+          unregisterPeer = () => loopbackJson(peerEndpoint, { token: store.token(), body: {
+            action: 'unregister', deliveryEndpoint,
+          } }).catch(() => {})
+          if (stopped) await unregisterPeer()
+        } else {
           await store.writeEndpoint({
             protocol: 1,
-            baseUrl: `${origin}${resolvedConfig.prefix}`,
+            baseUrl: baseUrl.href.replace(/\/$/u, ''),
             tokenPath: store.tokenPath,
             workspaceRoot: resolvedConfig.workspaceRoot,
             pluginVersion: VERSION,
             updatedAt: isoNow(),
           })
         }
-        await loadCodexClient(resolvedConfig, ctx, codexRef, logger)
       })
-      .catch((error) => logger.warn?.(`agent-bridge: initialisation failed: ${String(error?.stack ?? error)}`))
+    })().catch((error) => logger.warn?.(`agent-bridge: initialisation failed: ${String(error?.stack ?? error)}`))
 
     const disposers = []
 
@@ -148,6 +172,8 @@ export function apply(ctx, config = {}) {
     }
 
     return () => {
+      stopped = true
+      void unregisterPeer?.()
       for (const dispose of disposers.reverse()) {
         try {
           dispose()

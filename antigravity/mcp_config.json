@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agent-bridge": {
+      "command": "node",
+      "args": ["./server.mjs"],
+      "env": { "AGENT_BRIDGE_AUTOSTART": "1" }
+    }
+  }
+}

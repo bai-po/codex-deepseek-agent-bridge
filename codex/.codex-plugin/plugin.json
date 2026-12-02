@@ -1,7 +1,7 @@
 {
   "name": "deepseek-bridge",
-  "version": "1.0.5",
-  "description": "Codex side of the local Agent Bridge: lets Codex send tasks to the local DeepSeek Harness agent over 127.0.0.1 and receive actively pushed replies; open results expose status only.",
+  "version": "2.0.0",
+  "description": "本地三端任务桥（Codex ⇄ DeepSeek Harness ⇄ Antigravity）：支持真实会话标题发现、授权自动打通、独立中枢、目标停下提示与防无限回滚熔断。",
   "author": {
     "name": "Agent Bridge contributors"
   },
@@ -16,9 +16,9 @@
   "mcpServers": "./.mcp.json",
   "skills": "./skills/",
   "interface": {
-    "displayName": "Agent Bridge — Codex版",
-    "shortDescription": "Send tasks to the local DeepSeek Harness agent",
-    "longDescription": "通过本机认证桥接连接 Codex 与 DeepSeek Harness，支持会话编号、任务列表和修订、可恢复删除及双方确认闭环。",
+    "displayName": "Agent Bridge（三端任务桥）",
+    "shortDescription": "连接本机 Codex、DeepSeek Harness 与 Antigravity 协同派工",
+    "longDescription": "通过 127.0.0.1 本机中枢（支持独立自启与 DSH 内嵌）连接 Codex、DeepSeek Harness 与 Antigravity 三端。按真实会话标题自动发现目标，经你授权后自动打通并本地缓存密钥，支持同机互看进度、目标停下自动提醒、受阻防无限回滚熔断与双边验收闭环。",
     "developerName": "Agent Bridge contributors",
     "category": "Developer Tools",
     "capabilities": [
@@ -26,8 +26,8 @@
       "Write"
     ],
     "defaultPrompt": [
-      "登记当前聊天的桥接编号",
-      "列出桥接任务并查看结果"
+      "发现本机可连接的会话并派发任务",
+      "查看当前桥接状态与任务进度"
     ],
     "brandColor": "#4D6BFE",
     "logo": "./assets/icon-256.png",

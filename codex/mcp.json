@@ -1,12 +1,13 @@
 {
   "mcpServers": {
-    "deepseek_bridge": {
+    "agent_bridge": {
       "command": "node",
       "args": [
         "./server.mjs"
       ],
       "cwd": ".",
       "enabled": true,
+      "env": { "AGENT_BRIDGE_AUTOSTART": "1" },
       "env_vars": [
         "USERPROFILE",
         "HOME",
@@ -19,6 +20,8 @@
         "TEMP",
         "TMP",
         "DSH_AGENT_BRIDGE_HOME",
+        "AGENT_BRIDGE_HOME",
+        "AGENT_BRIDGE_PORT",
         "CODEX_HOME"
       ],
       "startup_timeout_sec": 20,

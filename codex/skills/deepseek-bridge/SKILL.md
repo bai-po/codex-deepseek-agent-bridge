@@ -1,11 +1,25 @@
 ---
-name: deepseek-bridge
-description: 用于将任务交给本机 DeepSeek Harness，登记当前会话编号，管理桥接任务列表、修订及双方验收闭环。
+name: agent-bridge
+description: 在 Codex 中与本机 DeepSeek Harness、Antigravity 协同派工：按真实会话标题授权自动打通，支持本地密钥自动缓存、目标停下提醒与受阻防无限回滚熔断。
 ---
 
-## 未闭环只接受主动消息（1.0.4）
+## v2.0.0 三端工作流
 
-DeepSeek 必须主动用 codex_task(thread=<派发方真实 Codex thread UUID>, delivery=queue, message=<实际进度或审查结果>) 发送回报；只在自己的聊天回复、写 DONE、落盘报告或返回工具成功均不算发给 Codex。
+Codex 核对当前真实 thread UUID 后注册或领取 `CX-` 身份。使用 `bridge_task` 通过已确认的路由向 DeepSeek（`DS-`）或 Antigravity（`AG-`）主动发送。收到投递后按发送方编号回报，并引用任务编号和修订。接收方 Antigravity 查收本端定向推送。
+
+- **零隐式记忆。** 派发和回报都写清任务、范围、验收、证据和回信地址。
+- **结构化协议优先。** 核对目标端、会话和授权。使用工具的修订、稳定 requestId、结论与证据字段。
+- **事实导向纠偏。** 用实际结果、期望结果和最小修复说明偏差，按更正或验收流程处理。
+
+按 T3 Code 跨软件规则核对工具能力与明确的目标会话，分别报告入队、收件、回报和双边验收。推送失败时只查元数据，闭环通知无需回信。手册保留 default-zero state-only waiting 的旧结果入口约定。
+
+**简洁输出规则（Concise Output Rule）。** 面向用户聚焦任务、结论和下一步，用会话标题（`displayName`）指代对端。仅在报错、投递异常、排查故障或用户主动追问时展示相关 `taskId`、`agentId`、`sessionId`、`eventId`、`requestId`、`transportTaskId` 或原始回执 JSON。
+
+**授权自动打通规则（Authorized Auto-Connect Rule）。** 目标尚未登记时，先用 `bridge_agent(action="discover")` 查找真实会话标题。请用户确认目标并授权，然后用 `bridge_agent(action="connect", userAuthorized: true, side, sessionId)` 打通并发送。接收会话通过 `claim` 或首次 `register` 私存自己的密钥，用户无需切窗口预登记。
+
+## 未闭环只接受主动消息
+
+旧版 Codex ⇄ DeepSeek 调用使用 codex_task(thread=<派发方真实 Codex thread UUID>, delivery=queue, message=<实际进度或审查结果>) 主动回报。新版任务按投递头中的发送方编号用 bridge_task 回报。写在自己聊天或本地文件的结果应另行主动投递。
 
 Codex 等待主动到达当前聊天的消息。即使等待十分钟、旧工具描述叫“读回”、工具不可用或发现报告文件，也不得调用结果/会话/日志/报告读取来取得未闭环的 DeepSeek 正文。可以按需要检查健康、运行状态与任务归属元数据，不持续轮询正文。超时不是完成或闭环。不要绕过桥接限制用文件系统、会话记录或其他接口读取对方回报；工具不可用时报告未发送并修复推送通道。
 

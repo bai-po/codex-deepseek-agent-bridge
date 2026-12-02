@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
-import {mkdir,mkdtemp,readFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,rm} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {createStore} from '../deepseek/lib/store.mjs';
 import {createBridgeServer} from '../deepseek/lib/bridge-server.mjs';
@@ -42,6 +42,6 @@ test('spliced and user/message copies of one marker prompt exactly once and matc
   await store.close();const persisted=JSON.parse(await readFile(store.tasksPath,'utf8')).tasks.filter(record=>record.taskId===sent.taskId);
   assert.equal(persisted.length,1,'the paired follow events must correspond to one persisted task record');
  }finally{
-  channel.close();bridge.dispose();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await store.close();
+  channel.close();bridge.dispose();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await store.close();await rm(dir,{recursive:true,force:true});
  }
 });

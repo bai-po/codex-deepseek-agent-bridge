@@ -1,22 +1,55 @@
 ﻿[CmdletBinding()]
 param(
-  [ValidateSet('Codex','DeepSeek','Both')][string]$Target = 'Both',
+  [ValidateSet('Codex','DeepSeek','Antigravity','Both','All')][string]$Target = 'Both',
   [switch]$DryRun,
   [string]$InstallRoot,
   [string]$DeepSeekProfile,
   [string]$CodexCommand = 'codex',
-  [switch]$HostStopped
+  [switch]$HostStopped,
+  [string]$AntigravityPluginDir
 )
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7+ is required; run this installer with pwsh. Windows PowerShell 5.1 is not supported.' }
 $ErrorActionPreference = 'Stop'
 $sourceRoot = Split-Path $PSScriptRoot -Parent
+$verifier = Join-Path $PSScriptRoot 'verify-install.mjs'
+$fileList = & node $verifier $sourceRoot --files
+if ($LASTEXITCODE -ne 0) { throw '源版本的发布校验失败。' }
+$releaseFiles = @(($fileList -join [Environment]::NewLine) | ConvertFrom-Json)
 $version = (Get-Content -LiteralPath (Join-Path $sourceRoot 'package.json') -Raw | ConvertFrom-Json).version
 if (!$InstallRoot) { $InstallRoot = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'AgentBridge' }
 if (!$DeepSeekProfile) { $DeepSeekProfile = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.dsh/profiles/desktop' }
 $destination = [IO.Path]::GetFullPath((Join-Path $InstallRoot $version))
+function Copy-ReleaseFiles([string]$from, [string]$to, [string[]]$paths) {
+  foreach ($relative in $paths) {
+    $copy = Join-Path $to $relative
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($copy)) | Out-Null
+    [IO.File]::Copy((Join-Path $from $relative), $copy, $false)
+  }
+}
 $profileManifest = Join-Path $DeepSeekProfile 'package.json'
-$codexSelected = $Target -in @('Codex','Both')
-$deepseekSelected = $Target -in @('DeepSeek','Both')
+$codexSelected = $Target -in @('Codex','Both','All')
+$deepseekSelected = $Target -in @('DeepSeek','Both','All')
+$antigravitySelected = $Target -in @('Antigravity','All')
+function Read-AgentBridgePlugin($directory) {
+  $manifest = Join-Path $directory 'plugin.json'
+  if (!(Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "找不到 Antigravity 插件清单：$manifest" }
+  $plugin = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+  if ($plugin.name -ne 'agent-bridge') { throw "Antigravity 插件清单名称不匹配：$manifest" }
+  return $plugin
+}
+if ($antigravitySelected) {
+  if (!$AntigravityPluginDir) { $AntigravityPluginDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.gemini/config/plugins/agent-bridge' }
+  $AntigravityPluginDir = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($AntigravityPluginDir))
+  $antigravityParent = [IO.Path]::GetDirectoryName($AntigravityPluginDir)
+  if (!$antigravityParent) { throw 'Antigravity 插件目录不能是磁盘根目录。' }
+  $antigravitySource = Join-Path $sourceRoot 'antigravity'
+  if ((Read-AgentBridgePlugin $antigravitySource).version -ne $version) { throw '源 Antigravity 插件版本不匹配。' }
+  $existingAntigravity = Get-Item -LiteralPath $AntigravityPluginDir -Force -ErrorAction SilentlyContinue
+  if ($existingAntigravity) {
+    if (!$existingAntigravity.PSIsContainer -or $existingAntigravity.LinkType) { throw "拒绝移动非预期插件路径：$AntigravityPluginDir" }
+    $null = Read-AgentBridgePlugin $AntigravityPluginDir
+  }
+}
 if ($deepseekSelected -and !(Test-Path -LiteralPath $profileManifest)) { throw "找不到 DeepSeek profile：$profileManifest；请用 -DeepSeekProfile 指定真实 profile。" }
 $packageLink = [IO.Path]::GetFullPath((Join-Path $DeepSeekProfile 'node_modules/dsh-agent-bridge'))
 $packageTarget = Join-Path $destination 'deepseek'
@@ -45,20 +78,30 @@ if ($codexSelected) {
   if ($LASTEXITCODE -ne 0 -or (@($pluginAddHelp) -join [Environment]::NewLine) -notmatch '--json') { throw 'Codex CLI 需要支持 plugin add --json；请升级 Codex CLI。' }
 }
 $plan = [ordered]@{ target=$Target; version=$version; destination=$destination; profile=$profileManifest; dryRun=[bool]$DryRun; backup='写入前保存 profile；版本目录存在则逐文件核对，不覆盖'; codex='通过 Codex CLI 注册并安装版本副本；遇到同名旧本地 marketplace 时先核验来源，再备份配置、切换并验证版本，失败时恢复旧来源' }
+if ($antigravitySelected) { $plan.antigravity = $AntigravityPluginDir }
 $plan | ConvertTo-Json
 if ($DryRun) { return }
 if (!$HostStopped) { throw '请先保存工作并暂停/退出相关宿主，再传 -HostStopped；脚本不会终止进程。' }
 # An existing version is immutable: reject changed files rather than overwrite it.
 if (Test-Path -LiteralPath $destination) {
-  foreach ($file in Get-ChildItem -LiteralPath $sourceRoot -Recurse -File -Force) {
-    $relative = [IO.Path]::GetRelativePath($sourceRoot,$file.FullName)
-    if ($relative -match '^(node_modules|work|\.git)[\\/]') { continue }
+  foreach ($relative in $releaseFiles) {
     $installedFile = Join-Path $destination $relative
-    if (!(Test-Path -LiteralPath $installedFile) -or (Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $installedFile).Hash) { throw "版本副本内容不一致：$relative；请使用新版本目录。" }
+    if (!(Test-Path -LiteralPath $installedFile -PathType Leaf) -or (Get-FileHash -LiteralPath (Join-Path $sourceRoot $relative)).Hash -ne (Get-FileHash -LiteralPath $installedFile).Hash) { throw "版本副本内容不一致：$relative；请使用新版本目录。" }
   }
 } else {
-  New-Item -ItemType Directory -Path $destination -Force | Out-Null
-  Get-ChildItem -LiteralPath $sourceRoot -Force | Where-Object { $_.Name -notin @('.git','node_modules','work') } | Copy-Item -Destination $destination -Recurse -Force
+  $parent = [IO.Path]::GetDirectoryName($destination)
+  $staging = [IO.Path]::GetFullPath((Join-Path $parent ('.agent-bridge-install-' + [Guid]::NewGuid().ToString('N'))))
+  if ([IO.Path]::GetDirectoryName($staging) -ne $parent) { throw '版本暂存目录越界。' }
+  New-Item -ItemType Directory -Path $parent -Force | Out-Null
+  New-Item -ItemType Directory -Path $staging | Out-Null
+  try {
+    Copy-ReleaseFiles $sourceRoot $staging $releaseFiles
+    & node $verifier $staging | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '暂存版本文件校验失败。' }
+    [IO.Directory]::Move($staging, $destination)
+  } finally {
+    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+  }
 }
 if ($deepseekSelected) {
   # Only the validated, exact package path is renamed; old directories and links remain recoverable.
@@ -86,7 +129,8 @@ if ($deepseekSelected) {
   if (!$profile.dependencies) { $profile.dependencies = @{} }
   if (!$profile.dsh) { $profile.dsh = @{} }
   if (!$profile.dsh.profile) { $profile.dsh.profile = @{} }
-  $bundles = @($profile.dsh.profile.bundles)
+  $bundles = @()
+  if ($null -ne $profile.dsh.profile.bundles) { $bundles = @($profile.dsh.profile.bundles) }
   $link = 'link:' + ((Join-Path $destination 'deepseek') -replace '\\','/')
   if ($profile.dependencies['dsh-agent-bridge'] -ne $link -or 'dsh-agent-bridge' -notin $bundles) {
     $backup = "$profileManifest.agent-bridge-$([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ')).bak"
@@ -220,5 +264,50 @@ if ($codexSelected) {
   }
   if ($previousWasRemoved) { Write-Output "Codex marketplace 已从旧目录切换到 $destination；旧版本文件保留：$previousRoot" }
   Write-Output "Codex 插件已安装：$selector（$version）"
+}
+if ($antigravitySelected) {
+  $packaged = Join-Path $destination 'antigravity'
+  $antigravityFiles = @($releaseFiles | Where-Object { $_.StartsWith('antigravity/') } | ForEach-Object { $_.Substring('antigravity/'.Length) })
+  function Test-AntigravityCopy($candidate) {
+    if (!(Test-Path -LiteralPath $candidate -PathType Container) -or (Read-AgentBridgePlugin $candidate).version -ne $version) { return $false }
+    foreach ($relative in $antigravityFiles) {
+      $copy = Join-Path $candidate $relative
+      if (!(Test-Path -LiteralPath $copy -PathType Leaf) -or (Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath (Join-Path $packaged $relative)).Hash) { return $false }
+    }
+    return $true
+  }
+  if (!(Test-AntigravityCopy $AntigravityPluginDir)) {
+    $name = [IO.Path]::GetFileName($AntigravityPluginDir)
+    $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '-' + [Guid]::NewGuid().ToString('N')
+    $backupRoot = Join-Path $antigravityParent '.agent-bridge-backups'
+    $stage = [IO.Path]::GetFullPath((Join-Path $antigravityParent ".$name-stage-$stamp"))
+    $backup = [IO.Path]::GetFullPath((Join-Path $backupRoot "$name-$stamp"))
+    if ([IO.Path]::GetDirectoryName($stage) -ne $antigravityParent -or [IO.Path]::GetDirectoryName($backup) -ne $backupRoot) { throw 'Antigravity 暂存或备份路径越界。' }
+    $backupFolder = Get-Item -LiteralPath $backupRoot -Force -ErrorAction SilentlyContinue
+    if ($backupFolder -and (!$backupFolder.PSIsContainer -or $backupFolder.LinkType)) { throw "拒绝使用非预期备份路径：$backupRoot" }
+    New-Item -ItemType Directory -Path $antigravityParent -Force | Out-Null
+    $movedOld = $false
+    $activated = $false
+    try {
+      Copy-ReleaseFiles $packaged $stage $antigravityFiles
+      if (!(Test-AntigravityCopy $stage)) { throw 'Antigravity 暂存副本核对失败。' }
+      if ($existingAntigravity) {
+        New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
+        Move-Item -LiteralPath $AntigravityPluginDir -Destination $backup
+        $movedOld = $true
+      }
+      Move-Item -LiteralPath $stage -Destination $AntigravityPluginDir
+      $activated = $true
+      if (!(Test-AntigravityCopy $AntigravityPluginDir)) { throw 'Antigravity 已安装插件版本或文件核对失败。' }
+    } catch {
+      if ($activated) { Move-Item -LiteralPath $AntigravityPluginDir -Destination $stage }
+      if ($movedOld) { Move-Item -LiteralPath $backup -Destination $AntigravityPluginDir }
+      throw
+    } finally {
+      if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    }
+    if ($movedOld) { Write-Output "Antigravity 插件备份：$backup" }
+  }
+  Write-Output "Antigravity 插件已安装：$AntigravityPluginDir（$version）"
 }
 Write-Output '文件安装完成。重启宿主后按 docs/INSTALL.md 做工具发现、health 和真实互发验收。'

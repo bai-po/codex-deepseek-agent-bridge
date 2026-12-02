@@ -1,7 +1,8 @@
 {
   "name": "agent-bridge",
+  "version": "2.0.0",
   "interface": {
-    "displayName": "Agent Bridge — Codex版"
+    "displayName": "Agent Bridge（三端任务桥）"
   },
   "plugins": [
     {

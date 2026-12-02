@@ -135,8 +135,9 @@ export function resolveCodexBin(explicit) {
   const installRoots = [
     path.join(localAppData, 'OpenAI', 'Codex', 'bin'),
     path.join(os.homedir(), 'AppData', 'Local', 'OpenAI', 'Codex', 'bin'),
-    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Codex', 'bin'),
   ];
+  const programFiles = process.env.ProgramFiles || (process.env.SystemRoot && path.join(path.dirname(process.env.SystemRoot), 'Program Files'));
+  if (programFiles) installRoots.push(path.join(programFiles, 'Codex', 'bin'));
   for (const root of installRoots) {
     let versions = [];
     try {
@@ -311,6 +312,28 @@ export function createCodexClient(options = {}) {
 
   const tasks = new Map(); // taskId -> task
   const threadLocks = new Map(); // threadId -> taskId
+  const taskErrorListeners = new Set();
+  const taskDoneListeners = new Set();
+  let closing = false;
+  if (typeof opts.onTaskError === 'function') taskErrorListeners.add(opts.onTaskError);
+  if (typeof opts.onTaskDone === 'function') taskDoneListeners.add(opts.onTaskDone);
+
+  function notifyTaskError(task) {
+    if (task.state !== 'error' || task.cancelled || task.replyRequired === false) return;
+    const metadata = { taskId: task.taskId, error: { code: task.error?.code }, updatedAt: task.updatedAt };
+    for (const listener of taskErrorListeners) {
+      // The hub may be waiting for send() to record the corresponding receipt.
+      void Promise.resolve().then(() => listener(metadata)).catch(() => {});
+    }
+  }
+
+  function notifyTaskDone(task) {
+    if (task.state !== 'done' || task.cancelled || task.replyRequired === false) return;
+    const metadata = { taskId: task.taskId, delivery: task.delivery, updatedAt: task.updatedAt };
+    for (const listener of taskDoneListeners) {
+      void Promise.resolve().then(() => listener(metadata)).catch(() => {});
+    }
+  }
 
   function releaseLock(task) {
     if (!task || task.delivery !== 'resume') return;
@@ -377,6 +400,8 @@ export function createCodexClient(options = {}) {
       task.ioErrors.push(`reply: ${err.message}`);
     }
     await persistMeta(task);
+    notifyTaskError(task);
+    notifyTaskDone(task);
     try {
       task.resolveFinal?.();
     } catch {
@@ -728,6 +753,24 @@ export function createCodexClient(options = {}) {
   }
 
   const client = {
+    onTaskError(listener) {
+      taskErrorListeners.add(listener);
+      return () => taskErrorListeners.delete(listener);
+    },
+    onTaskDone(listener) {
+      taskDoneListeners.add(listener);
+      return () => taskDoneListeners.delete(listener);
+    },
+    async close() {
+      closing = true;
+      const active = [...tasks.values()];
+      for (const task of active) {
+        if (task.settled) continue;
+        killTree(task);
+        void fail(task, bridgeError('codex/interrupted', 'Agent Bridge Hub stopped'));
+      }
+      await Promise.all(active.map(task => task.finalized));
+    },
     codexBin: config.codexBin,
     get available() {
       return Boolean(config.codexBin);
@@ -738,14 +781,16 @@ export function createCodexClient(options = {}) {
 
     /**
      * List resumable Codex threads, newest first.
-     * @param {{cwd?:string, limit?:number, all?:boolean}} [params]
+     * @param {{cwd?:string, limit?:number, all?:boolean, threadId?:string}} [params]
      *  - cwd: exact (case-insensitive) cwd filter. Defaults to the client cwd.
      *  - all: true disables the cwd filter and lists every thread.
      *  - limit: default 10, clamped to 1..200.
+     *  - threadId: exact match, applied before the limit.
      * @returns {Promise<Array<{threadId:string,cwd:string|null,title:string|null,updatedAt:string,rolloutPath:string}>>}
      */
     async listThreads(params = {}) {
-      const { cwd, limit, all } = params && typeof params === 'object' ? params : {};
+      const { cwd, limit, all, threadId: requestedId } = params && typeof params === 'object' ? params : {};
+      const threadFilter = requestedId?.toLowerCase();
       let wanted = null;
       if (!all) {
         if (typeof cwd === 'string' && cwd) wanted = normalizePathForCompare(cwd);
@@ -794,7 +839,7 @@ export function createCodexClient(options = {}) {
         if (!entry || entry.type !== 'session_meta' || !entry.payload) return null;
         const payload = entry.payload;
         const threadId = String(payload.id || payload.session_id || threadIdFromFilename(filePath) || '');
-        if (!threadId) return null;
+        if (!threadId || (threadFilter && threadId.toLowerCase() !== threadFilter)) return null;
         if (payload.thread_source === 'subagent' || (payload.source && payload.source.subagent)) return null;
         const threadCwd =
           typeof payload.cwd === 'string'
@@ -807,7 +852,7 @@ export function createCodexClient(options = {}) {
         return {
           threadId,
           cwd: threadCwd,
-          title: (indexEntry && indexEntry.title) || null,
+          title: indexEntry?.title || (typeof payload.title === 'string' ? payload.title : null),
           updatedAt,
           rolloutPath: filePath,
           createdAt: asIsoString(payload.timestamp) || asIsoString(entry.timestamp),
@@ -847,6 +892,7 @@ export function createCodexClient(options = {}) {
      *          delivery?:'resume'|'queue', timeoutMs?:number}} params
      */
     async send(params = {}) {
+      if (closing) throw bridgeError('codex/interrupted', 'Agent Bridge Hub stopped');
       const p = params && typeof params === 'object' ? params : {};
       const threadId = typeof p.threadId === 'string' ? p.threadId.trim() : '';
       const message = typeof p.message === 'string' ? p.message : '';
@@ -860,6 +906,7 @@ export function createCodexClient(options = {}) {
       const task = {
         delivery,
         threadId,
+        replyRequired: p.replyRequired !== false,
         message,
         title: typeof p.title === 'string' ? p.title : null,
         cwd: typeof p.cwd === 'string' && p.cwd ? path.resolve(p.cwd) : config.cwd,
@@ -921,6 +968,7 @@ export function createCodexClient(options = {}) {
         task.settled = true;
         task.state = 'error';
         task.error = { code: 'codex/io-error', message: `failed to prepare task directory: ${err.message}` };
+        notifyTaskError(task);
         task.resolveFinal?.();
         task.emitter.emit('settle');
         throw bridgeError('codex/io-error', task.error.message, { taskId: task.taskId });
@@ -928,6 +976,7 @@ export function createCodexClient(options = {}) {
 
       // Queue mode waits for the queue CLI only, never for the recipient agent.
       queueMicrotask(() => {
+        if (task.settled) return;
         const run = delivery === 'queue' ? startQueue(task) : startResume(task);
         Promise.resolve(run).catch((err) => fail(task, err));
       });

@@ -1,6 +1,8 @@
 import test from 'node:test';
+import { copyReleaseFixture } from './release-fixture.mjs';
 import assert from 'node:assert/strict';
-import {cp, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
+import { verify } from '../scripts/verify-install.mjs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
@@ -25,22 +27,11 @@ async function fixture(t,{failNewRoot=false}={}){
   const statePath=path.join(dir,'codex-state.json');
   const mockCli=path.join(dir,'codex-mock.ps1');
   const version=JSON.parse(await readFile(path.join(root,'package.json'),'utf8')).version;
-  await mkdir(path.join(source,'scripts'),{recursive:true});
-  await mkdir(path.join(source,'deepseek'),{recursive:true});
-  await mkdir(path.join(source,'codex','.codex-plugin'),{recursive:true});
-  await mkdir(path.join(source,'.agents','plugins'),{recursive:true});
+  await copyReleaseFixture(source);
   await mkdir(path.join(old,'codex','.codex-plugin'),{recursive:true});
   await mkdir(path.join(old,'.agents','plugins'),{recursive:true});
   await mkdir(codexHome,{recursive:true});
-  await cp(path.join(root,'scripts','install.ps1'),path.join(source,'scripts','install.ps1'));
-  await writeFile(path.join(source,'package.json'),JSON.stringify({version}));
-  await writeFile(path.join(source,'deepseek','package.json'),JSON.stringify({name:'dsh-agent-bridge',version}));
-  const marketplace={name:'agent-bridge',plugins:[{name:'deepseek-bridge',source:{path:'./codex',source:'local'}}]};
-  await writeFile(path.join(source,'.agents','plugins','marketplace.json'),JSON.stringify(marketplace));
-  await writeFile(path.join(source,'codex','plugin.json'),JSON.stringify({name:'deepseek-bridge',version,mcpServers:'./mcp.json'}));
-  await writeFile(path.join(source,'codex','.codex-plugin','plugin.json'),JSON.stringify({name:'deepseek-bridge',version}));
-  await writeFile(path.join(source,'codex','mcp.json'),JSON.stringify({mcpServers:{deepseek_bridge:{command:'node',args:['${PLUGIN_ROOT}/server.mjs']}}}));
-  await writeFile(path.join(source,'codex','server.mjs'),'');
+  const marketplace=JSON.parse(await readFile(path.join(source,'.agents/plugins/marketplace.json'),'utf8'));
   await writeFile(path.join(old,'.agents','plugins','marketplace.json'),JSON.stringify(marketplace));
   await writeFile(path.join(old,'codex','plugin.json'),JSON.stringify({name:'deepseek-bridge',version:'1.0.3-local.3',mcpServers:'./mcp.json'}));
   await writeFile(path.join(old,'codex','.codex-plugin','plugin.json'),JSON.stringify({name:'deepseek-bridge',version:'1.0.3-local.3'}));
@@ -86,10 +77,10 @@ Save-State;[Console]::Error.WriteLine('unsupported mock Codex command');exit 2
   return {dir,source,install,old,codexHome,statePath,mockCli,version};
 }
 
-function install(f){
+function install(f, target = 'Codex', extra = []){
   return spawnSync('pwsh',[
     '-NoProfile','-File',path.join(f.source,'scripts','install.ps1'),
-    '-Target','Codex','-InstallRoot',f.install,'-CodexCommand',f.mockCli,'-HostStopped',
+    '-Target',target,'-InstallRoot',f.install,'-CodexCommand',f.mockCli,'-HostStopped', ...extra,
   ],{encoding:'utf8',env:{...process.env,CODEX_HOME:f.codexHome,CODEX_MOCK_STATE:f.statePath}});
 }
 
@@ -128,4 +119,44 @@ test('Codex install restores the previous marketplace if the new source fails',o
   assert.equal(state.pluginVersion,'1.0.3-local.3');
   assert.equal(state.pluginEnabled,true);
   assert.equal(state.calls.filter(call=>call.includes('marketplace add')&&!call.endsWith('--help')).length,2);
+});
+
+test('All installs three isolated adapters and the standalone hub, excluding local state', options, async t => {
+  const f = await fixture(t);
+  const profile = path.join(f.dir, 'profile');
+  const plugin = path.join(f.dir, 'plugins', 'agent-bridge');
+  const extra = ['-DeepSeekProfile', profile, '-AntigravityPluginDir', plugin];
+  await mkdir(profile);
+  await writeFile(path.join(profile, 'package.json'), '{}');
+  await mkdir(plugin, {recursive:true});
+  await writeFile(path.join(plugin, 'plugin.json'), JSON.stringify({name:'agent-bridge', version:'1.0.5'}));
+  await writeFile(path.join(f.source, 'antigravity', 'token'), 'fixture-only');
+  const bundledHub = path.join(f.source, 'antigravity/lib/hub/server.mjs');
+  const originalHub = await readFile(bundledHub);
+  await writeFile(bundledHub, '// incomplete fixture');
+  const rejected = install(f, 'All', extra);
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /hub runtime byte mismatch/);
+  assert.equal(await readFile(path.join(profile, 'package.json'), 'utf8'), '{}');
+  assert.equal(JSON.parse(await readFile(f.statePath)).marketplace.root, f.old);
+  assert.deepEqual(await readdir(path.dirname(plugin)), ['agent-bridge']);
+
+  await writeFile(bundledHub, originalHub);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = install(f, 'All', extra);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const installed = path.join(f.install, f.version);
+  assert.equal((await verify(installed)).version, f.version);
+  assert.deepEqual(JSON.parse(await readFile(path.join(profile, 'package.json'))).dsh.profile.bundles, ['dsh-agent-bridge']);
+  assert.equal(JSON.parse(await readFile(f.statePath)).marketplace.root, installed);
+  assert.equal(JSON.parse(await readFile(path.join(profile, 'node_modules/dsh-agent-bridge/package.json'))).version, f.version);
+  assert.deepEqual(await readFile(path.join(plugin, 'lib/hub/server.mjs')), await readFile(path.join(installed, 'hub/server.mjs')));
+  for (const candidate of [plugin, path.join(installed, 'antigravity')]) {
+    await assert.rejects(readFile(path.join(candidate, 'token')), {code:'ENOENT'});
+  }
+  const backups = path.join(path.dirname(plugin), '.agent-bridge-backups');
+  const names = await readdir(backups);
+  assert.equal(names.length, 1);
+  assert.equal(JSON.parse(await readFile(path.join(backups, names[0], 'plugin.json'))).version, '1.0.5');
 });

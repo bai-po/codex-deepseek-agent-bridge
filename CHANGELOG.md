@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.2
+
+- Add Antigravity SEP-1865 MCP App (`bridge_console`, `ui://agent-bridge/console.html`), DSH left-sidebar native Shadow DOM console (`sidebar.panellist` + `main`), and Codex chat console shortcut (`bridge_routing(action="console")`).
+- Add `PreInvocation` and `Stop` anti-missed-read hooks (`antigravity/hooks.json`, `antigravity/hooks/inbox-guard.mjs`) and full `unreadInbox` tool reminders.
+- Default `send` and `correct` to `steer`, add configurable `codexTransport` (`resume` / `queue`, with automatic `active writer` fallback to `queue`), `cwd` support on session creation, project-name header deduplication, 16 MiB backward rollout model scan, and automatic/manual busy-occupancy release (`POST /v2/console/tasks/release`, 30m stale threshold, failure/stop release) plus human-readable operation logs.
+
+## 2.0.1
+
+- Add the zero-dependency local Hub Control Panel (`/ui`, accessible via `bridge_routing(action="console")` with 60s one-time ticket and HttpOnly same-origin cookie) with 5 tabs: 会话总览（default connected-only view, toggleable full scan with authorized connect, real model/effort metadata, authorized session creation）、分工配置（grouped by Codex/DSH/Antigravity with 4 capability-tier role presets per host, dropdown model/effort pickers, and per-target queue limit）、沟通与工时、运行日志、缓存与清理（filtered by session and time window with itemized preview）.
+- Add symmetric 3-party turn-end watching with 10s grace window (`stopNoticeGraceMs`), explicit `replyRequired` banners, disk-backed `agent-keys.json` caching across all 3 hosts, and multi-coordinator busy-lock (`recipient/busy` with `forceBusy` override).
+- Add `deliveryMode: "steer"` priority channel (`correct` defaults to `steer`, native DSH steer, honest Codex queue fallback, Antigravity inbox steer pinning + `watch-inbox.mjs` zero-token wakeup), configurable `maxQueuedPerTarget` (default 3), and `来自【项目名 · 会话标题（端名）】` message headers.
+
 ## 2.0.0
 
 - Add host session titles (`displayName`) and concise status output. `discover` lists session metadata, `connect` creates an authorized route, and the recipient can `claim` its private key once.

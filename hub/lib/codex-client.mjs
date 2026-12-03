@@ -15,8 +15,8 @@ import {legacyResultView} from './read-policy.mjs';
 // - `codex exec resume` is spawned with stdio pipes; the task text is written
 //   to stdin as UTF-8. stdout is treated as JSONL and decoded with a Buffer
 //   based line decoder (multi-byte code points may straddle chunk borders).
-// - One resume child per Codex thread at a time; conflicts throw
-//   code === 'codex/thread-busy'.
+// - One resume child per Codex thread at a time. Hub submissions waiting for
+//   a writer are persisted and restored before accepting new traffic.
 // - Task state is persisted under
 //   ~/.dsh/agent-bridge/codex-tasks/<taskId>/{meta.json,events.jsonl,reply.txt}
 //   so a restarted plugin can still answer status()/wait() for finished tasks.
@@ -32,6 +32,9 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { createInterface } from 'node:readline';
+import { codexCatalog, codexDefaults, codexModel } from './session-models.mjs';
+import { codexTurnEnd } from './turn-watch.mjs';
 
 const DEFAULT_RESUME_TIMEOUT_MS = 900_000; // 15 min
 const DEFAULT_QUEUE_TIMEOUT_MS = 60_000;
@@ -44,6 +47,8 @@ const LIST_CONCURRENCY = 8;
 const MAX_TERMINAL_TASKS = 100;
 
 const TERMINAL_STATES = new Set(['done', 'error']);
+const WRITER_CONFLICT = /already has an active writer|thread-store conflict/iu;
+const WRITER_QUEUE_NOTE = '目标线程已有活动写入者（通常由 Codex Desktop 打开），已自动改走 queue 投递。';
 
 function bridgeError(code, message, extra) {
   const err = new Error(message);
@@ -292,13 +297,15 @@ function threadIdFromFilename(filePath) {
 
 export function createCodexClient(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  const codexHome = opts.codexHome || path.join(os.homedir(), '.codex');
+  const codexHome = opts.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const config = {
     codexBin: opts.codexBin !== undefined ? opts.codexBin : resolveCodexBin(null),
     cwd: opts.cwd ? path.resolve(opts.cwd) : process.cwd(),
     logDir: path.resolve(opts.logDir || path.join(os.homedir(), '.dsh', 'agent-bridge', 'codex-tasks')),
     sessionsDir: path.resolve(opts.sessionsDir || path.join(codexHome, 'sessions')),
     indexFile: path.resolve(opts.indexFile || path.join(codexHome, 'session_index.jsonl')),
+    configFile: path.resolve(opts.configFile || path.join(codexHome, 'config.toml')),
+    modelsCache: path.resolve(opts.modelsCache || path.join(codexHome, 'models_cache.json')),
     resumeTimeoutMs: Number.isFinite(opts.resumeTimeoutMs) ? opts.resumeTimeoutMs : DEFAULT_RESUME_TIMEOUT_MS,
     queueTimeoutMs: Number.isFinite(opts.queueTimeoutMs) ? opts.queueTimeoutMs : DEFAULT_QUEUE_TIMEOUT_MS,
     spawn: typeof opts.spawn === 'function' ? opts.spawn : nodeSpawn,
@@ -311,16 +318,25 @@ export function createCodexClient(options = {}) {
   }
 
   const tasks = new Map(); // taskId -> task
-  const threadLocks = new Map(); // threadId -> taskId
+  const resumeQueues = new Map();
+  const resumeWorkers = new Map();
   const taskErrorListeners = new Set();
   const taskDoneListeners = new Set();
+  const taskStartListeners = new Set();
+  const queueFallbackListeners = new Set();
+  const sessionChildren = new Set();
+  const creatingThreads = new Set();
+  const createdThreads = new Map();
+  let resumeOrder = 0;
   let closing = false;
+  let shutdown;
   if (typeof opts.onTaskError === 'function') taskErrorListeners.add(opts.onTaskError);
   if (typeof opts.onTaskDone === 'function') taskDoneListeners.add(opts.onTaskDone);
 
   function notifyTaskError(task) {
     if (task.state !== 'error' || task.cancelled || task.replyRequired === false) return;
-    const metadata = { taskId: task.taskId, error: { code: task.error?.code }, updatedAt: task.updatedAt };
+    const metadata = { taskId: task.taskId, eventId: task.eventId, bridgeTaskId: task.bridgeTaskId,
+      error: { code: task.error?.code }, updatedAt: task.updatedAt };
     for (const listener of taskErrorListeners) {
       // The hub may be waiting for send() to record the corresponding receipt.
       void Promise.resolve().then(() => listener(metadata)).catch(() => {});
@@ -329,18 +345,53 @@ export function createCodexClient(options = {}) {
 
   function notifyTaskDone(task) {
     if (task.state !== 'done' || task.cancelled || task.replyRequired === false) return;
-    const metadata = { taskId: task.taskId, delivery: task.delivery, updatedAt: task.updatedAt };
+    const metadata = { taskId: task.taskId, eventId: task.eventId, delivery: task.delivery, updatedAt: task.updatedAt };
     for (const listener of taskDoneListeners) {
       void Promise.resolve().then(() => listener(metadata)).catch(() => {});
     }
   }
 
-  function releaseLock(task) {
-    if (!task || task.delivery !== 'resume') return;
-    if (threadLocks.get(task.threadId) === task.taskId) threadLocks.delete(task.threadId);
+  function queueResume(task) {
+    const key = task.threadId.toLowerCase();
+    const queue = resumeQueues.get(key) ?? [];
+    queue.push(task);
+    resumeQueues.set(key, queue);
+    return key;
   }
 
-  async function persistMeta(task) {
+  function drainResume(key) {
+    if (closing || creatingThreads.has(key) || resumeWorkers.has(key)) return;
+    const queue = resumeQueues.get(key);
+    if (!queue) return;
+    while (queue[0]?.settled) queue.shift();
+    const task = queue[0];
+    if (!task) return void resumeQueues.delete(key);
+    if (!task.prepared) return;
+    queue.shift();
+    const run = Promise.resolve().then(async () => {
+      if (closing || task.settled) return;
+      try { await startResume(task); }
+      catch (error) { await fail(task, bridgeError('codex/io-error', error.message)); }
+      await task.finalized;
+    }).finally(() => {
+      resumeWorkers.delete(key);
+      drainResume(key);
+    });
+    resumeWorkers.set(key, run);
+  }
+
+  async function atomicWrite(file, value) {
+    const temp = file + '.' + crypto.randomUUID() + '.tmp';
+    try {
+      await fs.writeFile(temp, value, { encoding: 'utf8', mode: 0o600 });
+      await fs.rename(temp, file);
+    } catch (error) {
+      await fs.rm(temp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+
+  function persistMeta(task, required = false) {
     const meta = {
       taskId: task.taskId,
       threadId: task.threadId,
@@ -351,21 +402,25 @@ export function createCodexClient(options = {}) {
       pid: task.pid || null,
       startedAt: task.startedAt,
       updatedAt: task.updatedAt,
+      ...(task.resumePhase && { resumePhase: task.resumePhase, resumeOrder: task.resumeOrder,
+        eventId: task.eventId, bridgeTaskId: task.bridgeTaskId, replyRequired: task.replyRequired, timeoutMs: task.timeoutMs }),
       request: { message: task.message, title: task.title ?? null },
       reply: task.reply,
       turnEnd: task.turnEnd,
       usage: task.usage,
       note: task.note,
+      fallbackMode: task.fallbackMode,
       warnings: task.warnings,
       error: task.error,
     };
     const body = `${JSON.stringify(meta, null, 2)}\n`;
-    task.persistChain = (task.persistChain || Promise.resolve())
-      .then(async () => { await fs.writeFile(task.metaPath, body, 'utf8'); await fs.writeFile(path.join(task.taskDir,'status.json'), JSON.stringify(legacyResultView(task,false)), 'utf8'); })
-      .catch((err) => {
-        task.ioErrors.push(`meta: ${err.message}`);
-      });
-    return task.persistChain;
+    const status = JSON.stringify({ ...legacyResultView(task,false), ...(task.resumePhase && { resumePhase: task.resumePhase }) });
+    const write = (task.persistChain || Promise.resolve()).then(async () => {
+      await atomicWrite(task.metaPath, body);
+      await atomicWrite(path.join(task.taskDir, 'status.json'), status);
+    });
+    task.persistChain = write.catch(err => task.ioErrors.push(`meta: ${err.message}`));
+    return required ? write : task.persistChain;
   }
 
   function appendEvents(task, payload) {
@@ -383,12 +438,12 @@ export function createCodexClient(options = {}) {
     task.settled = true;
     if (patch && typeof patch === 'object') Object.assign(task, patch);
     task.state = state;
+    delete task.resumePhase;
     task.updatedAt = new Date().toISOString();
-    if (task.timer) {
+    if (task.timer && !task.resumeChildOpen) {
       clearTimeout(task.timer);
       task.timer = null;
     }
-    releaseLock(task);
     try {
       await task.eventsChain;
     } catch {
@@ -458,16 +513,25 @@ export function createCodexClient(options = {}) {
         break;
       }
       case 'turn.started': {
+        task.turnObserved = true;
         if (task.state !== 'running') {
           task.state = 'running';
           task.updatedAt = new Date().toISOString();
           void persistMeta(task);
+          if (task.eventId && task.replyRequired) {
+            const metadata = { taskId: task.taskId, eventId: task.eventId, updatedAt: task.updatedAt };
+            for (const listener of taskStartListeners) void Promise.resolve().then(() => listener(metadata)).catch(() => {});
+          }
         }
         break;
       }
+      case 'item.started':
+        if (event.item?.type !== 'error') task.turnObserved = true;
+        break;
       case 'item.completed': {
         const item = event.item;
         if (!item || typeof item !== 'object') break;
+        if (item.type !== 'error') task.turnObserved = true;
         if (item.type === 'agent_message' && typeof item.text === 'string') {
           task.reply = item.text; // last agent message wins
         } else if (item.type === 'error') {
@@ -483,25 +547,47 @@ export function createCodexClient(options = {}) {
         void finish(task, 'done');
         break;
       }
-      case 'turn.failed': {
-        const message =
-          (event.error && event.error.message) ||
-          event.message ||
-          (typeof event.error === 'string' ? event.error : 'codex turn failed');
-        void fail(task, bridgeError('codex/turn-failed', message));
-        break;
-      }
+      case 'turn.failed':
       case 'error': {
-        // Top-level error event is fatal (item-level errors are warnings).
         const message =
           (event.error && event.error.message) ||
           event.message ||
           (typeof event.error === 'string' ? event.error : 'codex reported an error');
-        void fail(task, bridgeError('codex/turn-failed', message));
+        const failure = bridgeError('codex/turn-failed', message);
+        if (task.turnObserved) void fail(task, failure);
+        else {
+          task.resumeFailure = failure;
+          task.writerConflict ||= WRITER_CONFLICT.test(message);
+        }
         break;
       }
       default:
         break;
+    }
+  }
+
+  async function fallbackToQueue(task) {
+    const observation = { taskId: task.taskId, eventId: task.eventId, bridgeTaskId: task.bridgeTaskId,
+      threadId: task.threadId, replyRequired: task.replyRequired };
+    const observers = await Promise.allSettled([...queueFallbackListeners].map(listener =>
+      Promise.resolve().then(() => listener(observation))));
+    if (closing || task.settled) return;
+    task.delivery = 'queue';
+    task.fallbackMode = 'queue';
+    task.timeoutMs = config.queueTimeoutMs;
+    task.stderrTail = '';
+    appendEvents(task, { type: 'client/transport-fallback', from: 'resume', to: 'queue', reason: 'active-writer' });
+    await persistMeta(task, true);
+    if (closing || task.settled) return;
+    await startQueue(task);
+    await task.finalized;
+    if (task.state === 'queued') {
+      const receipt = { ...observation, delivery: 'queue', fallbackMode: 'queue', state: 'queued', note: task.note };
+      for (const observer of observers) {
+        if (observer.status === 'fulfilled' && typeof observer.value === 'function') {
+          void Promise.resolve().then(() => observer.value(receipt)).catch(() => {});
+        }
+      }
     }
   }
 
@@ -516,6 +602,13 @@ export function createCodexClient(options = {}) {
         ),
       );
     }
+    if (task.resumePhase === 'waiting') {
+      // A durable starting marker prevents a restart from replaying a prompt
+      // whose consumption could be uncertain.
+      task.resumePhase = 'starting';
+      await persistMeta(task, true);
+      if (closing || task.settled) return;
+    }
     // NOTE: -C belongs to `codex exec` (parent); current CLI rejects it after
     // the `resume` subcommand, so it must precede `resume`. The child process
     // also starts in task.cwd as a second layer of cwd control.
@@ -527,6 +620,7 @@ export function createCodexClient(options = {}) {
     try {
       child = config.spawn(bin, args, {
         cwd: task.cwd || config.cwd,
+        env: { ...process.env, CODEX_HOME: codexHome },
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -534,6 +628,17 @@ export function createCodexClient(options = {}) {
       return fail(task, bridgeError('codex/spawn-failed', `failed to spawn codex: ${err.message}`));
     }
     task.child = child;
+    task.resumeChildOpen = true;
+    const closed = new Promise(resolve => {
+      const release = () => {
+        task.resumeChildOpen = false;
+        clearTimeout(task.timer);
+        task.timer = null;
+        resolve();
+      };
+      child.once('close', release);
+      child.once('error', () => { if (!child.pid) release(); });
+    });
     task.pid = child.pid || null;
     task.spawnedAt = new Date().toISOString();
     void persistMeta(task);
@@ -551,7 +656,9 @@ export function createCodexClient(options = {}) {
     });
     child.stdout?.on('error', (err) => task.ioErrors.push(`stdout: ${err.message}`));
     child.stderr?.on('data', (chunk) => {
-      task.stderrTail = tail(task.stderrTail + chunk.toString('utf8'), STDERR_KEEP);
+      const stderr = task.stderrTail + chunk.toString('utf8');
+      task.writerConflict ||= WRITER_CONFLICT.test(stderr);
+      task.stderrTail = tail(stderr, STDERR_KEEP);
     });
     child.stderr?.on('error', () => {});
     child.on('error', (err) => {
@@ -561,6 +668,14 @@ export function createCodexClient(options = {}) {
       const rest = decoder.flush();
       if (rest) handleCodexEvent(task, rest);
       if (task.settled) return;
+      if (!signal && !task.turnObserved && task.writerConflict && (code !== 0 || task.resumeFailure)) {
+        void fallbackToQueue(task).catch(error => fail(task, bridgeError('codex/io-error', error.message)));
+        return;
+      }
+      if (task.resumeFailure) {
+        void fail(task, task.resumeFailure);
+        return;
+      }
       if (code === 0) {
         if (!task.turnEnd) {
           task.turnEnd = {
@@ -591,6 +706,7 @@ export function createCodexClient(options = {}) {
     }
 
     task.timer = setTimeout(() => {
+      killTree(task);
       if (task.settled) return;
       task.timedOut = true;
       void fail(
@@ -600,9 +716,8 @@ export function createCodexClient(options = {}) {
           `codex exec resume did not finish within ${task.timeoutMs}ms`,
         ),
       );
-      killTree(task);
     }, task.timeoutMs);
-    return undefined;
+    return closed;
   }
 
   async function startQueue(task) {
@@ -620,6 +735,7 @@ export function createCodexClient(options = {}) {
     try {
       child = config.spawn(bin, ['queue', '--thread', task.threadId, '--message', task.message], {
         cwd: task.cwd || config.cwd,
+        env: { ...process.env, CODEX_HOME: codexHome },
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -653,8 +769,8 @@ export function createCodexClient(options = {}) {
       task.stderrTail = tail(stderr, STDERR_KEEP);
       const queued = /Queued message\s+\S+\s+for thread/i.test(stdout);
       if (code === 0 && queued) {
-        task.note =
-          'queued only: Codex consumes it when that thread is open in the Codex TUI/Desktop app; this channel does not track the turn';
+        task.note = task.fallbackMode === 'queue' ? WRITER_QUEUE_NOTE
+          : 'queued only: Codex consumes it when the target thread is open in the Codex TUI/Desktop app';
         appendEvents(task, { type: 'client/queue', ok: true, stdout: tail(stdout, 2000) });
         return finish(task, 'queued');
       }
@@ -689,7 +805,28 @@ export function createCodexClient(options = {}) {
       title: task.title ?? null,
       messageLength: task.message.length,
     });
-    await persistMeta(task);
+    await persistMeta(task, true);
+  }
+
+  function createTask(fields) {
+    const taskId = fields.taskId ?? makeTaskId();
+    const taskDir = path.join(config.logDir, taskId);
+    const task = {
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      state: 'queued', reply: '', usage: null, turnEnd: null, error: null, note: null,
+      child: null, pid: null, timer: null, settled: false, parseErrors: 0,
+      warnings: [], ioErrors: [], stderrTail: '',
+      ...fields,
+      taskId, taskDir, codexBin: config.codexBin,
+      metaPath: path.join(taskDir, 'meta.json'),
+      eventsPath: path.join(taskDir, 'events.jsonl'),
+      replyPath: path.join(taskDir, 'reply.txt'),
+      emitter: new EventEmitter(),
+    };
+    task.finalized = new Promise(resolve => { task.resolveFinal = resolve; });
+    tasks.set(taskId, task);
+    return task;
   }
 
   function snapshot(task) {
@@ -703,6 +840,7 @@ export function createCodexClient(options = {}) {
       usage: task.usage || null,
       error: task.error || null,
       note: task.note || null,
+      ...(task.fallbackMode && { fallbackMode: task.fallbackMode }),
       startedAt: task.startedAt,
       updatedAt: task.updatedAt,
       cwd: task.cwd,
@@ -738,6 +876,7 @@ export function createCodexClient(options = {}) {
       usage: meta.usage || null,
       error: meta.error || null,
       note: meta.note || null,
+      ...(meta.fallbackMode && { fallbackMode: meta.fallbackMode }),
       startedAt: meta.startedAt,
       updatedAt: meta.updatedAt,
       cwd: meta.cwd,
@@ -753,6 +892,37 @@ export function createCodexClient(options = {}) {
   }
 
   const client = {
+    async recoverPendingResumes() {
+      const entries = await fs.readdir(config.logDir, { withFileTypes: true }).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      const directories = entries.filter(entry => entry.isDirectory() && /^cx_[a-z0-9_]+$/u.test(entry.name));
+      const pending = await mapLimit(directories, LIST_CONCURRENCY, async ({ name }) => {
+        const taskDir = path.join(config.logDir, name);
+        const status = await fs.readFile(path.join(taskDir, 'status.json'), 'utf8').then(JSON.parse).catch(() => null);
+        if (!status?.resumePhase || isTerminal(status.state)) return null;
+        const meta = await fs.readFile(path.join(taskDir, 'meta.json'), 'utf8').then(JSON.parse).catch(() => null);
+        if (meta?.taskId !== name || (meta.delivery !== 'resume' && meta.fallbackMode !== 'queue') || !['waiting', 'starting'].includes(meta.resumePhase) ||
+            isTerminal(meta.state) || tasks.has(name) || typeof meta.threadId !== 'string' ||
+            typeof meta.request?.message !== 'string' || !Number.isSafeInteger(meta.resumeOrder)) return null;
+        return meta;
+      });
+      for (const meta of pending.filter(Boolean).sort((a, b) => a.resumeOrder - b.resumeOrder)) {
+        const task = createTask({
+          taskId: meta.taskId, threadId: meta.threadId, delivery: meta.delivery, cwd: meta.cwd,
+          title: meta.request.title, message: meta.request.message, replyRequired: meta.replyRequired, eventId: meta.eventId,
+          bridgeTaskId: meta.bridgeTaskId, fallbackMode: meta.fallbackMode,
+          startedAt: meta.startedAt, updatedAt: meta.updatedAt,
+          timeoutMs: meta.timeoutMs ?? config.resumeTimeoutMs, resumePhase: meta.resumePhase,
+          resumeOrder: meta.resumeOrder, prepared: true,
+        });
+        resumeOrder = Math.max(resumeOrder, task.resumeOrder);
+        if (task.resumePhase === 'waiting') queueResume(task);
+        else await fail(task, bridgeError('codex/interrupted-uncertain', 'Hub 重启时投递可能已经开始，请先核对目标会话。'));
+      }
+      for (const key of resumeQueues.keys()) drainResume(key);
+    },
     onTaskError(listener) {
       taskErrorListeners.add(listener);
       return () => taskErrorListeners.delete(listener);
@@ -761,15 +931,132 @@ export function createCodexClient(options = {}) {
       taskDoneListeners.add(listener);
       return () => taskDoneListeners.delete(listener);
     },
-    async close() {
-      closing = true;
-      const active = [...tasks.values()];
-      for (const task of active) {
-        if (task.settled) continue;
-        killTree(task);
-        void fail(task, bridgeError('codex/interrupted', 'Agent Bridge Hub stopped'));
+    onTaskStart(listener) {
+      taskStartListeners.add(listener);
+      return () => taskStartListeners.delete(listener);
+    },
+    onQueueFallback(listener) {
+      queueFallbackListeners.add(listener);
+      return () => queueFallbackListeners.delete(listener);
+    },
+    async queueMessageConsumed(threadId, eventId) {
+      const file = await this.findRolloutPath(threadId);
+      if (!file) return false;
+      let consumed = false;
+      const detect = codexTurnEnd(eventId, () => { consumed = true; });
+      const stream = createReadStream(file, { encoding: 'utf8' });
+      const lines = createInterface({ input: stream, crlfDelay: Infinity });
+      try {
+        for await (const line of lines) {
+          if (!line.includes(eventId)) continue;
+          let record;
+          try { record = JSON.parse(line); } catch { continue; }
+          detect(record);
+          if (consumed) return true;
+        }
+        return false;
+      } finally {
+        stream.destroy();
       }
-      await Promise.all(active.map(task => task.finalized));
+    },
+    async findRolloutPath(threadId) {
+      const id = threadId.toLowerCase();
+      const matches = (await collectRolloutFiles(config.sessionsDir)).filter(file => threadIdFromFilename(file) === id);
+      return matches.sort((a, b) => path.basename(b).localeCompare(path.basename(a)))[0];
+    },
+    modelDefaults() {
+      return codexDefaults(config.configFile);
+    },
+    modelCatalog() {
+      return codexCatalog(config.modelsCache);
+    },
+    async createSession({ model, reasoningEffort, prompt, cwd = config.cwd }) {
+      if (closing || !config.codexBin) throw bridgeError('codex/cli-not-found', 'Codex CLI 不可用');
+      const args = ['exec', ...(cwd ? ['-C', cwd] : []), '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '--color', 'never'];
+      if (model) args.push('--model=' + model);
+      if (reasoningEffort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(reasoningEffort));
+      args.push('-');
+      return new Promise((resolve, reject) => {
+        let child;
+        try {
+          child = config.spawn(config.codexBin, args, {
+            cwd, env: { ...process.env, CODEX_HOME: codexHome },
+            windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+          });
+        } catch {
+          reject(bridgeError('codex/cli-unavailable', '无法启动 Codex CLI'));
+          return;
+        }
+        sessionChildren.add(child);
+        let threadId;
+        const releaseCreation = () => {
+          clearTimeout(timeout);
+          sessionChildren.delete(child);
+          if (threadId) {
+            creatingThreads.delete(threadId);
+            drainResume(threadId);
+          }
+        };
+        let timeout = setTimeout(() => {
+          child.kill();
+          reject(bridgeError('codex/create-uncertain', 'Codex 未在时限内报告新线程编号，请先核对宿主会话'));
+        }, Math.min(config.queueTimeoutMs, 25_000));
+        let pending = '';
+        child.stdout?.setEncoding('utf8').on('data', chunk => {
+          pending += chunk;
+          let next;
+          while ((next = pending.indexOf('\n')) >= 0) {
+            const record = parseCodexEvent(pending.slice(0, next));
+            pending = pending.slice(next + 1);
+            const id = record?.thread_id;
+            if (!threadId && record?.type === 'thread.started' && typeof id === 'string' &&
+                /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(id)) {
+              clearTimeout(timeout);
+              timeout = setTimeout(() => child.kill(), config.resumeTimeoutMs);
+              threadId = id.toLowerCase();
+              creatingThreads.add(threadId);
+              createdThreads.set(threadId, { cwd });
+              if (createdThreads.size > 200) createdThreads.delete(createdThreads.keys().next().value);
+              resolve({ sessionId: id });
+            }
+          }
+          if (pending.length > 1024 * 1024) pending = '';
+        });
+        child.on('error', () => {
+          releaseCreation();
+          reject(bridgeError('codex/cli-unavailable', '无法启动 Codex CLI'));
+        });
+        child.on('close', () => {
+          releaseCreation();
+          reject(bridgeError('codex/create-failed', 'Codex CLI 退出前未报告新线程编号'));
+        });
+        child.stdin?.on('error', () => {});
+        child.stdin?.end(prompt || '请确认会话已就绪，先等待后续任务。');
+      });
+    },
+    close() {
+      if (shutdown) return shutdown;
+      closing = true;
+      for (const child of sessionChildren) child.kill();
+      const active = [...tasks.values()];
+      shutdown = Promise.all([
+        ...resumeWorkers.values(),
+        ...active.map(async task => {
+          await task.preparation?.catch(() => {});
+          if (task.resumeChildOpen) killTree(task);
+          if (!task.settled) {
+            if (task.resumePhase === 'waiting') {
+              task.resolveFinal();
+              task.emitter.emit('settle');
+            } else {
+              if (!task.resumeChildOpen) killTree(task);
+              await fail(task, bridgeError('codex/interrupted', 'Agent Bridge Hub stopped'));
+            }
+          }
+          return task.finalized;
+        }),
+      ]);
+      return shutdown;
     },
     codexBin: config.codexBin,
     get available() {
@@ -789,7 +1076,7 @@ export function createCodexClient(options = {}) {
      * @returns {Promise<Array<{threadId:string,cwd:string|null,title:string|null,updatedAt:string,rolloutPath:string}>>}
      */
     async listThreads(params = {}) {
-      const { cwd, limit, all, threadId: requestedId } = params && typeof params === 'object' ? params : {};
+      const { cwd, limit, all, threadId: requestedId, modelMetadata } = params && typeof params === 'object' ? params : {};
       const threadFilter = requestedId?.toLowerCase();
       let wanted = null;
       if (!all) {
@@ -820,7 +1107,8 @@ export function createCodexClient(options = {}) {
         /* index optional */
       }
 
-      const files = await collectRolloutFiles(config.sessionsDir);
+      const files = (await collectRolloutFiles(config.sessionsDir)).filter(file => !threadFilter ||
+        !threadIdFromFilename(file) || threadIdFromFilename(file) === threadFilter);
       const records = await mapLimit(files, LIST_CONCURRENCY, async (filePath) => {
         let mtimeMs = 0;
         try {
@@ -855,7 +1143,9 @@ export function createCodexClient(options = {}) {
           title: indexEntry?.title || (typeof payload.title === 'string' ? payload.title : null),
           updatedAt,
           rolloutPath: filePath,
+          source: typeof payload.source === 'string' ? payload.source : undefined,
           createdAt: asIsoString(payload.timestamp) || asIsoString(entry.timestamp),
+          modelHeader: payload,
           _mtimeMs: mtimeMs,
         };
       });
@@ -870,20 +1160,32 @@ export function createCodexClient(options = {}) {
           deduped.set(key, record);
         }
       }
-      return [...deduped.values()]
+      const selected = [...deduped.values()]
         .sort((a, b) => {
           const delta = Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0);
           if (delta !== 0 && Number.isFinite(delta)) return delta;
           return b._mtimeMs - a._mtimeMs;
         })
-        .slice(0, max)
-        .map((record) => ({
+        .slice(0, max);
+      const defaults = modelMetadata ? await client.modelDefaults() : undefined;
+      return mapLimit(selected, LIST_CONCURRENCY, async record => ({
           threadId: record.threadId,
           cwd: record.cwd,
           title: record.title,
           updatedAt: record.updatedAt,
           rolloutPath: record.rolloutPath,
+          ...(record.source && { source: record.source }),
+          ...(modelMetadata && await codexModel(record.rolloutPath, record.modelHeader, defaults)),
         }));
+    },
+
+    async deliveryForThread(threadId, preferred = 'queue') {
+      const id = threadId.toLowerCase();
+      const [thread] = await client.listThreads({ all: true, threadId, limit: 1 });
+      const created = createdThreads.get(id);
+      const exec = Boolean(created || thread?.source === 'exec');
+      if (preferred === 'resume' || exec) return { delivery: 'resume', cwd: thread?.cwd ?? created?.cwd, exec };
+      return { delivery: 'queue' };
     },
 
     /**
@@ -891,97 +1193,54 @@ export function createCodexClient(options = {}) {
      * @param {{threadId:string, message:string, title?:string, cwd?:string,
      *          delivery?:'resume'|'queue', timeoutMs?:number}} params
      */
-    async send(params = {}) {
+    async send(params = {}, resolvedDelivery) {
       if (closing) throw bridgeError('codex/interrupted', 'Agent Bridge Hub stopped');
       const p = params && typeof params === 'object' ? params : {};
       const threadId = typeof p.threadId === 'string' ? p.threadId.trim() : '';
       const message = typeof p.message === 'string' ? p.message : '';
-      const delivery = p.delivery === 'queue' ? 'queue' : 'resume';
       if (!threadId) throw bridgeError('codex/bad-request', 'threadId is required');
       if (!message.trim()) throw bridgeError('codex/bad-request', 'message is required');
       if (p.delivery && p.delivery !== 'resume' && p.delivery !== 'queue') {
         throw bridgeError('codex/bad-request', `unsupported delivery: ${p.delivery}`);
       }
-
-      const task = {
+      const destination = resolvedDelivery ?? (p.delivery === 'queue'
+        ? await client.deliveryForThread(threadId) : { delivery: 'resume' });
+      const { delivery } = destination;
+      if (closing) throw bridgeError('codex/interrupted', 'Agent Bridge Hub stopped');
+      const task = createTask({
         delivery,
         threadId,
+        eventId: p.eventId,
+        bridgeTaskId: p.bridgeTaskId,
         replyRequired: p.replyRequired !== false,
         message,
         title: typeof p.title === 'string' ? p.title : null,
-        cwd: typeof p.cwd === 'string' && p.cwd ? path.resolve(p.cwd) : config.cwd,
-        startedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        state: 'queued',
-        reply: '',
-        usage: null,
-        turnEnd: null,
-        error: null,
-        note: null,
-        child: null,
-        pid: null,
-        timer: null,
-        settled: false,
-        parseErrors: 0,
-        warnings: [],
-        ioErrors: [],
-        stderrTail: '',
+        cwd: typeof p.cwd === 'string' && p.cwd ? path.resolve(p.cwd) : destination.cwd ?? config.cwd,
+        ...(delivery === 'resume' && p.durableResume && { resumePhase: 'waiting', resumeOrder: ++resumeOrder }),
         timeoutMs:
           Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
             ? p.timeoutMs
             : delivery === 'queue'
               ? config.queueTimeoutMs
               : config.resumeTimeoutMs,
-      };
-      task.taskId = makeTaskId();
-      task.codexBin = config.codexBin;
-      task.taskDir = path.join(config.logDir, task.taskId);
-      task.metaPath = path.join(task.taskDir, 'meta.json');
-      task.eventsPath = path.join(task.taskDir, 'events.jsonl');
-      task.replyPath = path.join(task.taskDir, 'reply.txt');
-      task.emitter = new EventEmitter();
-      task.finalized = new Promise((resolve) => {
-        task.resolveFinal = resolve;
       });
-
-      // Busy check + lock are synchronous: two concurrent resume sends for the
-      // same thread cannot both proceed.
-      if (delivery === 'resume') {
-        const busyTaskId = threadLocks.get(threadId);
-        if (busyTaskId && tasks.get(busyTaskId) && !tasks.get(busyTaskId).settled) {
-          throw bridgeError(
-            'codex/thread-busy',
-            `thread ${threadId} already has a running resume task (${busyTaskId})`,
-            { threadId, taskId: busyTaskId },
-          );
-        }
-        threadLocks.set(threadId, task.taskId);
-      }
-
-      tasks.set(task.taskId, task);
+      const threadKey = delivery === 'resume' ? queueResume(task) : undefined;
       pruneTasks();
 
       try {
-        await prepareTask(task);
+        task.preparation = prepareTask(task);
+        await task.preparation;
+        task.prepared = true;
       } catch (err) {
-        releaseLock(task);
-        task.settled = true;
-        task.state = 'error';
-        task.error = { code: 'codex/io-error', message: `failed to prepare task directory: ${err.message}` };
-        notifyTaskError(task);
-        task.resolveFinal?.();
-        task.emitter.emit('settle');
+        await fail(task, bridgeError('codex/io-error', `failed to prepare task directory: ${err.message}`));
+        if (threadKey) drainResume(threadKey);
         throw bridgeError('codex/io-error', task.error.message, { taskId: task.taskId });
       }
 
-      // Queue mode waits for the queue CLI only, never for the recipient agent.
-      queueMicrotask(() => {
-        if (task.settled) return;
-        const run = delivery === 'queue' ? startQueue(task) : startResume(task);
-        Promise.resolve(run).catch((err) => fail(task, err));
-      });
-
-      if (delivery === 'queue') {
+      if (threadKey) drainResume(threadKey);
+      else {
+        // Desktop queue mode waits for the CLI acknowledgement only.
+        if (!task.settled && !closing) void startQueue(task).catch(err => fail(task, err));
         await task.finalized;
         if (task.state === 'error') throw bridgeError(task.error?.code ?? 'codex/queue-failed',task.error?.message ?? 'queue transport failed',{taskId:task.taskId});
       }
@@ -1084,6 +1343,7 @@ export function createCodexClient(options = {}) {
         task.cancelled = true;
         await fail(task, bridgeError('codex/cancelled', 'task cancelled by caller'));
         killTree(task);
+        if (task.delivery === 'resume') drainResume(task.threadId.toLowerCase());
       }
       return snapshot(task);
     },

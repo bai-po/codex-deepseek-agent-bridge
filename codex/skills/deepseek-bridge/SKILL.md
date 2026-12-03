@@ -3,7 +3,9 @@ name: agent-bridge
 description: 在 Codex 中与本机 DeepSeek Harness、Antigravity 协同派工：按真实会话标题授权自动打通，支持本地密钥自动缓存、目标停下提醒与受阻防无限回滚熔断。
 ---
 
-## v2.0.0 三端工作流
+## v2.0.2 三端工作流
+
+用户说“打开后台”或“打开控制台”时，立即调用 `bridge_routing(action="console")` 并给出可点击的一次性本机链接。
 
 Codex 核对当前真实 thread UUID 后注册或领取 `CX-` 身份。使用 `bridge_task` 通过已确认的路由向 DeepSeek（`DS-`）或 Antigravity（`AG-`）主动发送。收到投递后按发送方编号回报，并引用任务编号和修订。接收方 Antigravity 查收本端定向推送。
 
@@ -17,21 +19,21 @@ Codex 核对当前真实 thread UUID 后注册或领取 `CX-` 身份。使用 `b
 
 **授权自动打通规则（Authorized Auto-Connect Rule）。** 目标尚未登记时，先用 `bridge_agent(action="discover")` 查找真实会话标题。请用户确认目标并授权，然后用 `bridge_agent(action="connect", userAuthorized: true, side, sessionId)` 打通并发送。接收会话通过 `claim` 或首次 `register` 私存自己的密钥，用户无需切窗口预登记。
 
-## 未闭环只接受主动消息
+## 主动回报与开放期读取
 
-旧版 Codex ⇄ DeepSeek 调用使用 codex_task(thread=<派发方真实 Codex thread UUID>, delivery=queue, message=<实际进度或审查结果>) 主动回报。新版任务按投递头中的发送方编号用 bridge_task 回报。写在自己聊天或本地文件的结果应另行主动投递。
+`send` 和 `correct` 默认 `steer`，普通排队需显式传 `deliveryMode: "queue"`。发往 Codex 的通道由 Hub 的 `codexTransport` 决定，默认 `resume`，以实际回执为准。
 
-Codex 等待主动到达当前聊天的消息。即使等待十分钟、旧工具描述叫“读回”、工具不可用或发现报告文件，也不得调用结果/会话/日志/报告读取来取得未闭环的 DeepSeek 正文。可以按需要检查健康、运行状态与任务归属元数据，不持续轮询正文。超时不是完成或闭环。不要绕过桥接限制用文件系统、会话记录或其他接口读取对方回报；工具不可用时报告未发送并修复推送通道。
+有疑问时，接收方先用 `bridge_task(action="send")` 向原发送方澄清，并关联原任务与修订。需要用户明确权限或授权时可直接确认。发送方也无法判断时，由发送方统一询问用户。自询问起 10 分钟内无反馈，由发送方决定按低风险方案推进、收缩范围，或用 `block` 记录待复核项并推进其他工作。超时不会替代明确授权。
 
-bridge_task 的 list/get/refresh 及变更回执在未闭环时隐藏对方正文、证据与嵌套回执；自己写的内容仍可查。deepseek_result 对未闭环任务仅返回状态且 reply=null。queued/running/done/error、停止运行、单方 complete/confirm 或工具返回成功都不是闭环。只有服务验证同修订 complete、双方 accepted confirm 和已送达的 replyRequired=false 闭环事件后，才允许读取这个任务的归档；reopen 后重新隐藏。不得为读正文先做虚假验收或提前关闭。
+新版任务通过 `bridge_task(action="send")` 向投递头中的原发送方主动回报，并关联原任务号和修订。Antigravity 的收件确认与双边验收是独立操作。
 
-Codex 的 deepseek_result 默认 waitMs=0，立即读取一次状态；显式 waitMs>0 时只提交一次 `POST /tasks/{id}/wait` 状态等待，最长 30000ms，服务仍按闭环策略过滤响应。未闭环时 reply=null；这不是等待读取 DeepSeek 正文的接口，也不能作为轮询工具。
+`open-local` 允许任务参与者用本人凭据查阅开放任务正文、历史、证据和本机传输记录。运行状态、阅读内容、主动回报和双边验收分别记录。经本机管理凭据登录控制台，可查看 Hub 范围内的任务记录。
 
-旧 deepseek_task 必须携带 replyThreadId=<当前真实 Codex thread UUID>；旧工具不支持该字段时，在 summary 单独一行写 [Agent Bridge Reply-To: codex <UUID>]。没有实际会话 UUID 时先解决身份缺失，禁止 PID、最新会话猜测和其他聊天编号。v2 从登记的发送方 sessionId 带入回信目标。replyRequired=false 是无需回信通知，不要求回信地址；收到闭环通知后不回执。
+旧 `deepseek_task` 需要当前真实 Codex thread UUID。旧 schema 不支持 `replyThreadId` 时可在正文单独一行提供 `[Agent Bridge Reply-To: codex <UUID>]`。旧版 DSH 回报可以用 `codex_task(thread=<该 UUID>, delivery=queue, message=<实际进度或结果>)`。收到 `replyRequired=false` 的通知无需回复。
 
-发送较长审查时可分条主动发送。共享文件可作为事先授权的输入材料，但不能用其替代未闭环的对方回报推送；对方应主动发送结论与必要证据。插件限制桥接接口和代理使用流程，不宣称撤销通用文件系统权限。
+发现推送异常时按恢复手册核对路由、回执与宿主事件。
 
-
+DSH 的 `codex_task` 只执行发送。`codex_result` 立即查一次结果。Codex 的 `deepseek_result` 默认 `waitMs=0`，显式正值用一次 `POST /tasks/{id}/wait` 等待状态变化，最多 30000 ms。结果可以包含当前可读取的回复，尚无回复时为 `reply=null`；状态等待不等同于等待对方主动回报。
 
 先调用 `bridge_manual` 或读取 `bridge://manual` 获得当前包的完整手册。不要将旧工程提示或其他聊天内容当成本次授权。
 

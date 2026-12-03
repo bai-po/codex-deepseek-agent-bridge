@@ -1,0 +1,10 @@
+{
+  "agent-bridge-inbox-guard": {
+    "PreInvocation": [
+      { "type": "command", "command": "node ./hooks/inbox-guard.mjs", "timeout": 5 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "node ./hooks/inbox-guard.mjs", "timeout": 5 }
+    ]
+  }
+}

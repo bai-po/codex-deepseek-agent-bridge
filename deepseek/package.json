@@ -1,19 +1,23 @@
 {
   "name": "dsh-agent-bridge",
-  "version": "2.0.0",
+  "version": "2.0.2",
   "displayName": "Agent Bridge — DeepSeek版",
   "description": "本地三端任务桥 DeepSeek Harness 端（Codex ⇄ DeepSeek Harness ⇄ Antigravity）：支持内嵌或接入独立本机中枢、会话标题发现、授权自动打通、停下提示与受阻防无限回滚熔断。",
   "type": "module",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./ui/dsh-console-client.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./assets/icon-256.png"
   },
   "files": [
     "index.js",
+    "console-launcher.mjs",
     "lib",
+    "ui",
+    "skills",
     "locale",
     "assets",
     "MANUAL.md",
@@ -21,6 +25,9 @@
     "cordis.patch.yml"
   ],
   "dsh": {
+    "client": {
+      "platform": "web"
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }

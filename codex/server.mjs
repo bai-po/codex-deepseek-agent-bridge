@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import {legacyResultView,taskResultView} from './lib/read-policy.mjs';
-import {AGENT_SCHEMA,TASK_SCHEMA,agentToolArgs,argumentError} from './lib/contracts.mjs';
+import {AGENT_SCHEMA,TASK_SCHEMA,ROUTING_TOOL_SCHEMA,agentToolArgs,argumentError,routingOperation} from './lib/contracts.mjs';
 /**
  * Codex MCP adapter for the local Tri-Party Agent Bridge.
  *
@@ -20,11 +20,12 @@ import {AGENT_SCHEMA,TASK_SCHEMA,agentToolArgs,argumentError} from './lib/contra
 
 import { createInterface } from "node:readline";
 import { request as httpRequest } from "node:http";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { agentKeyCache } from "./lib/hub/lib/agent-key-cache.mjs";
 
 const SERVER_NAME = "deepseek-bridge";
 const SERVER_VERSION = JSON.parse(await readFile(new URL("./plugin.json", import.meta.url), "utf8")).version;
@@ -478,7 +479,7 @@ const TOOLS = [
     title: "Send task to DeepSeek",
     description:
       "Hand a self-contained task to the local DeepSeek Harness (DSH) agent over 127.0.0.1. " +
-      "Returns a transport taskId. DeepSeek must actively push replies to replyThreadId using codex_task; never read/poll an open conversation or report file. deepseek_result exposes status only until verified bilateral closure. " +
+      "Returns a transport taskId. DeepSeek can actively push replies to replyThreadId using codex_task. Open-local results expose available local reply content. " +
       "The DSH agent does not see this Codex conversation, so put every needed fact, path and constraint in `summary` " +
       "(<= 4000 chars; longer text is rejected without sending).",
     inputSchema: {
@@ -522,7 +523,7 @@ const TOOLS = [
     title: "DeepSeek task status or closed archive",
     description:
       "Read metadata-only state; never pull peer content before bilateral closure. Wait for DeepSeek to actively push its message. Closed tasks alone permit scoped archive reads. Read the state of a task previously sent with deepseek_task, optionally waiting up to 30 s for new activity. " +
-      "waitMs defaults to 0 for an immediate status read; a positive value sends one POST /tasks/{id}/wait (maximum 30000 ms) to wait for state changes only. Open-task content remains filtered and reply=null. This is not a peer-reply wait. done is a completed turn, never bilateral closure. Do not repeatedly poll; peer results arrive by pushed message.",
+      "waitMs defaults to 0 for an immediate result; a positive value sends one POST /tasks/{id}/wait (maximum 30000 ms) to wait for state changes. Available open-local reply content can be returned. done is a completed turn. Bilateral closure requires both confirmations.",
     inputSchema: {
       type: "object",
       properties: {
@@ -568,34 +569,7 @@ function validateV2(args, schema) {
   const problem = argumentError(schema, args);
   if (problem) throw badRequest(problem);
 }
-function keyCachePath() {
-  return path.join(dshBridgeHome(), "agent-keys.json");
-}
-
-async function readCachedKey(agentId) {
-  if (!agentId) return undefined;
-  try {
-    const map = JSON.parse(await readFile(keyCachePath(), "utf8"));
-    return typeof map?.[agentId] === "string" && map[agentId] ? map[agentId] : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function saveCachedKey(agentId, agentKey) {
-  if (!agentId || !agentKey) return;
-  try {
-    const file = keyCachePath();
-    let map = {};
-    try { map = JSON.parse(await readFile(file, "utf8")); } catch { map = {}; }
-    if (!map || typeof map !== "object" || Array.isArray(map)) map = {};
-    map[agentId] = agentKey;
-    await mkdir(path.dirname(file), { recursive: true });
-    await writeFile(file, JSON.stringify(map, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  } catch {
-    /* best-effort local key cache */
-  }
-}
+const localKeys = agentKeyCache(dshBridgeHome());
 
 async function toolBridgeAgent(args) {
   validateV2(args, AGENT_SCHEMA);
@@ -611,7 +585,7 @@ async function toolBridgeAgent(args) {
     }
   }
   const result = await httpJson(await loadBridge(), 'POST', 'v2/agent', input);
-  if (result?.id && result?.agentKey) await saveCachedKey(result.id, result.agentKey);
+  if (result?.id && result?.agentKey) await localKeys.save(result.id, result.agentKey);
   return result;
 }
 async function toolBridgeTask(args) {
@@ -619,7 +593,7 @@ async function toolBridgeTask(args) {
   // Service owns action-specific required fields, identity, state and revision validation.
   const bridge = await loadBridge();
   await requirePushOnlyService(bridge);
-  const agentKey = args.agentKey || await readCachedKey(args.actorId);
+  const agentKey = args.agentKey || await localKeys.read(args.actorId);
   const value = await httpJson(bridge, "POST", "v2/task", { ...args, ...(agentKey !== undefined && { agentKey }), side: "codex" });
   return taskResultView(value, args.actorId);
 }
@@ -630,16 +604,22 @@ async function requirePushOnlyService(bridge) {
 async function toolBridgeManual() {
   return { uri: "bridge://manual", text: await readFile(fileURLToPath(new URL("./MANUAL.md", import.meta.url)), "utf8") };
 }
+async function toolBridgeRouting(args) {
+  const { route, body } = routingOperation(args);
+  return httpJson(await loadBridge(), body === undefined ? 'GET' : 'POST', route, body);
+}
 TOOLS.push(
- { name: "bridge_agent", title: "Bridge agent identity", description: "Discover session titles, list/get existing routes, and connect an unregistered target only after the user approves it. Register or claim with your actual current Codex thread UUID. Keep the one-time agentKey private.", inputSchema: AGENT_SCHEMA },
- { name: "bridge_task", title: "Bridge task lifecycle", description: "Create/list/get/edit/delete/restore/send/refresh/correct/complete/confirm/close/reopen/import. Actively send to a registered DeepSeek (DS-) or Antigravity (AG-) recipient. Open outputs hide peer content and evidence. Every action requires your actorId and private agentKey. Sent content requires an explicit correction. Both parties confirm the same revision before closure. The single replyRequired=false notice needs no reply. The hub validates action-specific fields, ownership and expectedRevision.", inputSchema: TASK_SCHEMA },
- { name: "bridge_manual", title: "Bridge manual", description: "Read packaged Codex manual, also available as bridge://manual.", inputSchema: { type: "object", properties: {}, additionalProperties: false } }
+ { name: "bridge_agent", title: "Bridge agent identity", description: "Discover session titles and list/get existing routes. These actions report busy, activeTaskCount, the latest active task and owner, and separate unclosedCount and awaitingAcceptance counts. Connect an unregistered target only after the user approves it. Register or claim with your actual current Codex thread UUID. Keep the cached agentKey private. Use recoverKey:true to recover a lost key for your current thread.", inputSchema: AGENT_SCHEMA },
+ { name: "bridge_task", title: "Bridge task lifecycle", description: "Create/list/get/edit/delete/restore/send/refresh/correct/complete/confirm/block/close/reopen/import. Send and correct default to steer. Specify deliveryMode:queue for ordinary queue admission (recipient/queue-full). Codex defaults to background resume and reports the actual channel. recipient/busy protects other owners; use forceBusy:true only for an intentional override. Clarify with the original sender first unless explicit user authorization is needed. The sender asks the user if needed and decides how to proceed after 10 minutes without feedback. Set replyRequired=false for a one-way notice. For replies supply replyToTaskId and replyToRevision. Use block when stuck. Supply your own actorId. The adapter can fill your agentKey from the local cache. Both parties confirm the same revision before closure.", inputSchema: TASK_SCHEMA },
+ { name: "bridge_manual", title: "Bridge manual", description: "Read packaged Codex manual, also available as bridge://manual.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+ { name: "bridge_routing", title: "Bridge routing and console", description: "Read or update routing, including the Codex transport, and list models. When the user says “打开后台” or “打开控制台”, immediately call with action=console and present the clickable one-time local console link.", inputSchema: ROUTING_TOOL_SCHEMA }
 );
 
 const HANDLERS = {
   bridge_agent: toolBridgeAgent,
   bridge_task: toolBridgeTask,
   bridge_manual: toolBridgeManual,
+  bridge_routing: toolBridgeRouting,
   deepseek_task: toolDeepseekTask,
   deepseek_result: toolDeepseekResult,
   deepseek_status: toolDeepseekStatus,
@@ -682,7 +662,7 @@ function handleInitialize(params) {
       "Agent Bridge connects local Codex, DeepSeek Harness and Antigravity agents over loopback HTTP. " +
       "Discover the real session title with bridge_agent before routing. For an unregistered session ask for the user's approval, then connect with userAuthorized:true and send with bridge_task. Only the receiving session can claim its private key. " +
       "In replies to the user, use displayName and focus on the task, outcome and next step. Leave taskId, agentId, sessionId, eventId, requestId, transportTaskId and raw receipts in tools unless needed for an error, delivery incident, troubleshooting or an explicit request. Use deepseek_status to diagnose the hub. " +
-      "Read bridge://manual for the shared rules: self-contained tasks, structured protocol, and evidence-based correction. Before bilateral closure, only actively pushed peer messages provide their content.",
+      "Read bridge://manual for the shared rules: self-contained tasks, structured protocol, and evidence-based correction. Use explicit replyRequired and prefer active push under the open-local policy.",
   };
 }
 

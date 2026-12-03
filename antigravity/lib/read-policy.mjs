@@ -13,28 +13,33 @@ export function hasVerifiedClosure(task) {
 
 function receiptView(value) {
   if (!value) return null;
-  return pick(value, ['state', 'transportTaskId', 'side', 'replyRequired', 'inboxMessageId', 'note']);
+  return pick(value, ['state', 'transportTaskId', 'side', 'delivery', 'replyRequired', 'inboxMessageId', 'note', 'fallbackMode']);
 }
 
 export function taskView(task, _actorId) {
+  const replyRequired = task.replyRequired !== false;
   if (hasVerifiedClosure(task)) {
-    return { ...clone(task), readPolicy: 'closed-archive', archiveAvailable: true, contentAvailable: true };
+    const { stoppedTurnIds, lastRecipientReplyRevision, ...archive } = task;
+    return { ...clone(archive), replyRequired, readPolicy: 'closed-archive', archiveAvailable: true, contentAvailable: true };
   }
   return {
     ...pick(task, [
       'id', 'ownerId', 'recipientId', 'title', 'content', 'revision', 'deliveryRevision',
-      'state', 'deleted', 'createdAt', 'updatedAt', 'deletedAt', 'closedAt',
-      'legacyTaskId', 'legacyDirection', 'history', 'rollbackCount', 'maxRollbacks',
-      'blocked', 'stoppedNotices',
+      'state', 'deliveryMode', 'deleted', 'createdAt', 'updatedAt', 'deletedAt', 'closedAt',
+      'legacyTaskId', 'legacyDirection', 'history', 'rollbackCount', 'totalRollbacks', 'maxRollbacks',
+      'blocked', 'stoppedNotices', 'lastRecipientReplyAt', 'replyToTaskId', 'replyToRevision',
     ]),
+    replyRequired,
     readPolicy: 'open-local',
     archiveAvailable: true,
     contentAvailable: true,
     nextAction: task.state === 'blocked'
       ? '任务已受阻熔断，请双方自查原因；人工确认后由发起方调用 reopen 恢复。'
+      : task.state === 'released'
+        ? '本机操作员已结束占用。若需继续，由发起方调用 reopen 开启新修订。'
       : '优先等待对方主动投递消息；必要时可直接查看任务正文、回报证据或本机会话记录。',
     events: (task.events ?? []).map(event => ({
-      ...pick(event, ['id', 'type', 'revision', 'phase', 'replyRequired', 'errorCode', 'at']),
+      ...pick(event, ['id', 'type', 'revision', 'phase', 'replyRequired', 'deliveryMode', 'errorCode', 'at', 'acceptedAt', 'runtime']),
       receipt: receiptView(event.receipt),
       ...(event.error ? { error: pick(event.error, ['code', 'message']) } : {}),
     })),
@@ -52,7 +57,7 @@ export function taskResultView(value, actorId) {
 }
 
 export function legacyResultView(task, archiveAllowed = true) {
-  const meta = pick(task, ['taskId', 'threadId', 'delivery', 'state', 'sessionId', 'cwd', 'title', 'summary', 'status', 'createdAt', 'updatedAt', 'turnSeq', 'matched', 'waitedMs']);
+  const meta = pick(task, ['taskId', 'threadId', 'delivery', 'fallbackMode', 'note', 'state', 'sessionId', 'cwd', 'title', 'summary', 'status', 'createdAt', 'updatedAt', 'turnSeq', 'matched', 'waitedMs']);
   return {
     ...meta,
     reply: clone(task.reply ?? null),

@@ -18,6 +18,11 @@ export async function startStandaloneHub({
   port = process.env.AGENT_BRIDGE_PORT || 0,
   prefix = '/agent-bridge',
   codexClient,
+  stopNoticeGraceMs,
+  busyStaleMs,
+  maxQueuedPerTarget,
+  antigravityBrainDir,
+  antigravityEnvironment,
   workspaceRoot = process.cwd(),
   logger = console,
 } = {}) {
@@ -37,7 +42,8 @@ export async function startStandaloneHub({
     }) : codexClient;
     const bridge = createBridgeServer({
       ctx: { sessionController: { list: async () => ({ items: [] }) } },
-      config: { prefix, workspaceRoot, hubMode: 'standalone' },
+      config: { prefix, workspaceRoot, hubMode: 'standalone', stopNoticeGraceMs, busyStaleMs, maxQueuedPerTarget,
+        antigravityBrainDir, antigravityEnvironment },
       store, codexRef: { client }, logger,
     });
     bridge.watchCodexClient(client);

@@ -1,7 +1,7 @@
 import { lstat, readFile, readdir } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
-import { hubMirrors, runtimeMirrors } from './sync-shared.mjs';
+import { dshConsoleBundle, hubMirrors, runtimeMirrors } from './sync-shared.mjs';
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
 const manifests = {
@@ -29,7 +29,7 @@ export async function verify(root = repository) {
   }
 
   const pkg = await json('package.json');
-  check(pkg.version === '2.0.0', 'package.json: release version 2.0.0');
+  check(pkg.version === '2.0.2', 'package.json: release version 2.0.2');
   check(pkg.scripts?.hub === 'node hub/server.mjs', 'package.json: standalone hub entry');
   const metadata = {};
   for (const [file, name] of Object.entries(manifests)) {
@@ -54,15 +54,24 @@ export async function verify(root = repository) {
     check(config.env?.AGENT_BRIDGE_AUTOSTART === '1', `${file}: standalone hub auto-start`);
     if (name === 'agent_bridge') check(config.cwd === '.' && config.enabled !== false, `${file}: enabled in plugin directory`);
   }
+  const inboxGuard = (await json('antigravity/hooks.json'))?.['agent-bridge-inbox-guard'];
+  for (const event of ['PreInvocation', 'Stop']) {
+    const handlers = inboxGuard?.[event];
+    check(inboxGuard?.enabled !== false && Array.isArray(handlers) && handlers.length === 1 &&
+      handlers[0]?.type === 'command' && handlers[0]?.command === 'node ./hooks/inbox-guard.mjs' && handlers[0]?.timeout === 5,
+    `antigravity/hooks.json: ${event} flat command with five-second timeout`);
+  }
 
   const dsh = metadata['deepseek/package.json'];
   check(dsh.main === 'index.js' && dsh.exports?.['.'] === './index.js' && dsh.dsh?.bundle?.patch === './cordis.patch.yml',
     'deepseek/package.json: entry and Cordis patch');
+  check(dsh.dsh?.client?.platform === 'web' && dsh.exports?.['./client'] === './ui/dsh-console-client.js',
+    'deepseek/package.json: native sidebar client export');
   check(dsh.exports?.['./icon'] === './assets/icon-256.png' && (await fileBytes('deepseek/assets/icon-256.png')).length <= 256 * 1024,
     'DSH icon path and size <= 256 KiB');
   check(dsh.exports?.['./locale/*.json'] === './locale/*.json' && dsh.exports?.['./package.json'] === './package.json',
     'deepseek/package.json: locale and package exports');
-  for (const entry of ['index.js', 'lib', 'locale', 'assets', 'MANUAL.md', 'README.md', 'cordis.patch.yml']) {
+  for (const entry of ['index.js', 'console-launcher.mjs', 'lib', 'ui', 'skills', 'locale', 'assets', 'MANUAL.md', 'README.md', 'cordis.patch.yml']) {
     check(dsh.files?.includes(entry), `deepseek/package.json: package includes ${entry}`);
   }
   const patch = (await fileBytes('deepseek/cordis.patch.yml')).toString();
@@ -74,12 +83,15 @@ export async function verify(root = repository) {
     '.gitignore', 'AGENTS.md', 'GEMINI.md', 'README.md', 'CHANGELOG.md', 'LICENSE',
     ...['agent-bridge-project', 'agent-bridge-protocol', 'agent-bridge-routing', 'test-artifact-storage'].map(name => `.agents/skills/${name}/SKILL.md`),
     ...['ARTWORK', 'INSTALL', 'PUSH-RECOVERY', 'TESTING', 'USAGE'].map(name => `docs/${name}.md`),
-    'scripts/install.ps1', 'scripts/package.ps1', 'scripts/sync-shared.mjs', 'scripts/verify-install.mjs',
+    'scripts/install.ps1', 'scripts/package.ps1', 'scripts/sync-shared.mjs', 'scripts/verify-install.mjs', 'scripts/dsh-console-client.js',
+    ...['build.mjs', 'console-runtime.mjs', 'package.json', 'package-lock.json'].map(name => `scripts/mcp-app/${name}`),
     'codex/server.mjs', 'codex/MANUAL.md', 'codex/skills/deepseek-bridge/SKILL.md', 'codex/scripts/launch_deepseek_bridge_mcp.cmd',
     'codex/assets/icon-128.png', 'codex/assets/icon-256.png', 'deepseek/index.js', 'deepseek/MANUAL.md', 'deepseek/README.md',
-    'deepseek/lib/tools.mjs', 'deepseek/lib/lifecycle-tools.mjs', 'deepseek/icon.svg', 'deepseek/assets/icon-128.png',
+    'deepseek/lib/tools.mjs', 'deepseek/lib/lifecycle-tools.mjs', 'deepseek/console-launcher.mjs', 'deepseek/ui/dsh-console-client.js', 'deepseek/icon.svg', 'deepseek/assets/icon-128.png',
+    'deepseek/skills/agent-bridge/SKILL.md',
     'deepseek/locale/en.json', 'deepseek/locale/zh.json', 'antigravity/server.mjs', 'antigravity/MANUAL.md',
-    'antigravity/rules/AGENTS.md', 'antigravity/skills/agent-bridge/SKILL.md',
+    'antigravity/rules/AGENTS.md', 'antigravity/skills/agent-bridge/SKILL.md', 'antigravity/watch-inbox.mjs', 'antigravity/ui/console-runtime.js',
+    'antigravity/hooks.json', 'antigravity/hooks/inbox-guard.mjs',
   ];
   const tests = await readdir(path.join(root, 'tests'), { withFileTypes: true });
   const testFiles = tests.filter(entry => entry.isFile() && entry.name.endsWith('.test.mjs'));
@@ -89,6 +101,8 @@ export async function verify(root = repository) {
     await fileBytes(file);
     checked.push(file);
   }
+  check((await fileBytes('deepseek/ui/dsh-console-client.js')).toString() === await dshConsoleBundle(pathToFileURL(path.resolve(root) + path.sep)),
+    'deepseek/ui/dsh-console-client.js: generated from canonical console');
 
   const mirrors = [
     ...runtimeMirrors.map(([directory, names]) => ['core', [directory], names]),

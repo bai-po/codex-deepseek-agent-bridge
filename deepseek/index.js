@@ -23,6 +23,7 @@ import { registerLifecycleTools } from './lib/lifecycle-tools.mjs'
 import { isoNow, normalizePrefix } from './lib/util.mjs'
 import { bridgeHome, discoverHub, loopbackJson, withHubStartupLock } from './lib/loopback.mjs'
 import { loopbackHttpUrl } from './lib/contracts.mjs'
+import { registerConsoleLauncher } from './console-launcher.mjs'
 
 export const name = 'agent-bridge'
 export const inject = ['webServer', 'sessionController', 'tools']
@@ -76,6 +77,9 @@ export function apply(ctx, config = {}) {
     autoNotify: config.autoNotify === true,
     maxWaitMs: config.maxWaitMs,
     taskTimeoutMs: config.taskTimeoutMs,
+    stopNoticeGraceMs: config.stopNoticeGraceMs,
+    busyStaleMs: config.busyStaleMs,
+    maxQueuedPerTarget: config.maxQueuedPerTarget,
     codexBin: config.codexBin,
   }
 
@@ -94,6 +98,12 @@ export function apply(ctx, config = {}) {
     logger,
     version: VERSION,
   })
+  ctx.inject?.(['connection'], scope => {
+    if (typeof scope.connection?.authorizeIndex === 'function') {
+      scope.effect(() => registerConsoleLauncher(scope, { stateDir, token: () => store.token(), getOrigin: () => resolveOrigin(scope) }),
+        'agent-bridge: DeepSeek sidebar console access')
+    }
+  })
 
   ctx.effect(() => {
     let stopped = false
@@ -103,7 +113,7 @@ export function apply(ctx, config = {}) {
     if (baseUrl) bridge.disableRequestDiscovery()
     void (async () => {
       const client = await loadCodexClient(resolvedConfig, codexRef, logger)
-      if (stopped) return
+      if (stopped) return client?.close?.()
       bridge.watchCodexClient(client)
       if (!baseUrl) return bridge.init()
       await withHubStartupLock(stateDir, async () => {
@@ -152,7 +162,7 @@ export function apply(ctx, config = {}) {
     }
 
     try {
-      disposers.push(...registerLifecycleTools(ctx, bridge))
+      disposers.push(...registerLifecycleTools(ctx, bridge, { stateDir }))
     } catch (error) {
       codexRef.toolRegistrationErrors.lifecycleTools = String(error?.message ?? error)
       logger.warn?.(`agent-bridge: lifecycle tool registration failed: ${codexRef.toolRegistrationErrors.lifecycleTools}`)
@@ -171,7 +181,7 @@ export function apply(ctx, config = {}) {
       logger.warn?.(`agent-bridge: ${bridge.routeError}; Codex → DSH delivery stays unavailable until the host is restarted.`)
     }
 
-    return () => {
+    return async () => {
       stopped = true
       void unregisterPeer?.()
       for (const dispose of disposers.reverse()) {
@@ -182,7 +192,7 @@ export function apply(ctx, config = {}) {
         }
       }
       bridge.dispose()
-      void store.close()
+      await Promise.all([codexRef.client?.close?.(), store.close()])
     }
   }, 'agent-bridge: tools, HTTP route, durable state')
 

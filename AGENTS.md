@@ -34,7 +34,7 @@ Codex、DeepSeek Harness 和 Antigravity 共享一套协议。每个任务有一
 - 发送前通过已认证的 `/health`、宿主提供的 `bridge_status` 或等效状态工具，以及 `bridge_agent list/get` 核对能力、版本和目标映射。使用指定提供方和真实会话，引用准确的 `agentId`（`CX-`、`DS-`、`AG-`）、`sessionId` 和 `taskId`。缺失时报告，不猜最新会话或 PID，不静默换端。
 - 每个对端或子代理只依赖显式、自包含的任务。新会话自行登记真实 `sessionId`，私存首次返回的 `agentKey`。所有任务操作（含查询）使用自己的密钥。DSH 投递预算是含桥接头的 **4000 字符**。
 - 按事件主动推送，遵守 `push-only-until-closed`。区分 `send`、`queue`、`steer`、`correct`、`cancel`、`close`、`reopen`。分别记录已入队、实际收到、提交完成与双边闭环。禁止用 `sleep` 配合 `get/result` 循环等待。相同投递意图保留 `requestId`，更正重试保留首次修订及载荷。
-- 只有同一修订的完成证据、双方接受和已投递的 `replyRequired=false` 终止事件才开放该任务归档。终止通知不回信、不自动再派工。Stop hook 与自动上报保持禁用。旧任务导入只保留引用和状态，禁止借导入获取未闭环正文。
+- 只有同一修订的完成证据、双方接受和已投递的 `replyRequired=false` 终止事件才开放该任务归档。终止通知不回信、不自动再派工。旧版 Codex Stop hook 与自动上报保持禁用。Antigravity 插件的 Stop Hook 检查本会话的未签收消息和在途回复监听。旧任务导入只保留引用和状态，禁止借导入获取未闭环正文。
 - `node hub/server.mjs` 可独立提供中枢。Codex 和 Antigravity 可配置 `AGENT_BRIDGE_AUTOSTART=1`，启动前先探测同一状态目录中已发布的 Hub。硬故障由 Hub 定向通知所有者，`replyRequired=false`，仅含状态元数据。告警不要求回执，任务状态和归档权限沿用原有规则。
 
 **简洁输出规则（Concise Output Rule）。** 面向用户聚焦任务、结论和下一步，用会话标题（`displayName`）指代对端。仅在报错、投递异常、排查故障或用户主动追问时展示相关 `taskId`、`agentId`、`sessionId`、`eventId`、`requestId`、`transportTaskId` 或原始回执 JSON。

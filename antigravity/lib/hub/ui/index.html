@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Agent Bridge 控制台</title>
+  <style nonce="__BRIDGE_NONCE__">
+    :root{font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif;color-scheme:light dark;--bg:#f4f6f8;--panel:#fff;--ink:#14222b;--muted:#52616d;--border:#dbe2e7;--brand:#14594c;--brand-ink:#fff;--soft:#eaf4ef;--warn:#953a25;--accent:#087461}
+    @media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#11191e;--panel:#19242b;--ink:#f3f6f7;--muted:#b1c2ca;--border:#374750;--brand:#93d6bb;--brand-ink:#102b22;--soft:#233a34;--warn:#ffae96;--accent:#9adebf}}
+    :root[data-theme=dark]{color-scheme:dark;--bg:#11191e;--panel:#19242b;--ink:#f3f6f7;--muted:#b1c2ca;--border:#374750;--brand:#93d6bb;--brand-ink:#102b22;--soft:#233a34;--warn:#ffae96;--accent:#9adebf}
+    *{box-sizing:border-box}body{margin:0;color:var(--color-text-primary,var(--ink));background:var(--color-background-primary,var(--bg))}[hidden]{display:none!important}
+    header{border-bottom:1px solid var(--border);background:var(--panel)}.wrap{max-width:1300px;margin:auto;padding-inline:clamp(18px,4vw,54px)}
+    .masthead,.heading,.row,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.masthead,.heading{justify-content:space-between}.masthead{padding-block:24px 16px}
+    h1,h2,h3,p{margin:0}h1{font-size:clamp(23px,4vw,32px);letter-spacing:-.04em}h2{font-size:clamp(22px,4vw,30px);letter-spacing:-.025em}h3{font-size:17px}
+    .muted,small{color:var(--muted)}.brand{display:flex;align-items:center;gap:12px}.mark{width:32px;height:32px;border:7px solid var(--brand);border-radius:13px 13px 13px 3px;transform:rotate(-10deg)}
+    nav{display:flex;gap:2px;overflow:auto;white-space:nowrap}nav button{background:none;border:0;border-radius:0;border-bottom:3px solid transparent;padding:12px 14px 10px;text-align:left;color:var(--muted)}
+    nav button[aria-current=page]{color:var(--accent);border-color:var(--accent);font-weight:700}
+    main{padding-block:26px 54px}.section{display:grid;grid-template-columns:minmax(0,1fr);gap:18px}.panel,.metric{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:16px}
+    .metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:12px}.metric strong{display:block;font-size:26px}
+    .table-wrap{max-width:100%;overflow:auto;border:1px solid var(--border);border-radius:12px;background:var(--panel);margin-top:10px}table{width:100%;border-collapse:collapse;text-align:left}
+    th,td{padding:11px 14px;border-bottom:1px solid var(--border);vertical-align:middle}th{color:var(--muted);background:var(--bg);font-size:13px;white-space:nowrap}tbody tr:last-child td{border-bottom:0}
+    button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer;border:1px solid var(--border);border-radius:8px;background:var(--panel);padding:8px 12px}
+    button:hover{border-color:var(--accent)}button:disabled{cursor:default;opacity:.55}.primary{background:var(--brand);color:var(--brand-ink);border-color:var(--brand);font-weight:650}
+    input,select,textarea{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--panel)}input[type=checkbox]{width:auto;accent-color:var(--accent)}
+    label{display:grid;gap:5px}.checkbox-row{display:flex;align-items:center;gap:8px}input:focus,textarea:focus,select:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+    .tag{display:inline-block;border-radius:999px;padding:3px 8px;background:var(--soft);color:var(--accent);white-space:nowrap;font-size:13px}.busy,.error{color:var(--warn)}.model{overflow-wrap:anywhere}
+    .gap{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}.title-cell{max-width:27rem;overflow-wrap:anywhere}.meta{display:block;font-size:12px}
+    .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}.wide{grid-column:1/-1}
+    #login{max-width:460px;margin:35px auto;display:grid;gap:16px}.notice{min-height:1.55em;padding-block:6px}
+    dialog{width:min(600px,calc(100% - 32px));background:var(--panel);color:var(--ink);border:1px solid var(--border);border-radius:16px;padding:22px}dialog::backdrop{background:#0a161c80}
+    details{padding:12px 0;border-bottom:1px solid var(--border)}details:last-child{border-bottom:0}summary{cursor:pointer;font-weight:650;overflow-wrap:anywhere}
+    .timeline{margin:12px 0 4px;padding:0 0 0 16px;list-style:none;border-left:2px solid var(--border)}.timeline li{padding:7px 0;overflow-wrap:anywhere}
+    .content{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px}.editor input{min-width:118px}.editor td:first-child input{min-width:190px}.editor input[type=number]{min-width:64px}.danger{color:var(--warn)}
+    .segments{display:flex;gap:4px;flex-wrap:wrap;padding:3px;border:1px solid var(--border);border-radius:10px;background:var(--panel)}
+    .segments button{border-color:transparent;background:transparent}.segments button[aria-pressed=true]{background:var(--soft);color:var(--accent);font-weight:700}
+    .picker{display:grid;gap:5px;min-width:144px}.chooser{margin-top:12px}.filter{flex:1;min-width:min(180px,100%)}
+    @media(max-width:640px){.masthead{align-items:flex-start}nav button{padding-inline:10px}.heading{align-items:flex-start}th,td{padding:9px 10px}}
+  </style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="masthead"><div class="brand"><span class="mark" aria-hidden="true"></span><h1>Agent Bridge</h1></div><div class="actions"><button id="open-browser" type="button" hidden>在浏览器打开</button><a id="browser-link" target="_blank" rel="noopener noreferrer" hidden>打开已生成的链接</a><span id="connection" class="tag">本机 Hub</span></div></div>
+  <nav id="navigation" aria-label="控制台" hidden>
+    <button type="button" data-tab="overview" aria-current="page">总览与会话</button><button type="button" data-tab="routing">分工配置</button>
+    <button type="button" data-tab="communications">沟通与工时</button><button type="button" data-tab="logs">运行日志</button><button type="button" data-tab="maintenance">缓存与清理</button>
+  </nav>
+</div></header>
+<main class="wrap">
+  <form id="login" class="panel" hidden>
+    <h2>登录控制台</h2><p class="muted">可以使用 Agent Bridge 提供的一次性入口，或输入本机 Hub 凭据。</p>
+    <label>本机 Hub 凭据<input name="proof" type="password" autocomplete="off" required></label>
+    <div class="actions"><button type="submit" class="primary">登录</button></div>
+  </form>
+  <p id="notice" class="notice muted" role="status" aria-live="polite"></p>
+  <div id="panels" hidden>
+    <section id="overview" class="section">
+      <div class="heading"><div><h2>会话总览</h2><p class="muted">查看三端模型、占用和任务发布者。</p></div>
+        <div class="actions"><button type="button" id="refresh-sessions">刷新</button><button type="button" id="open-create" class="primary">新建会话</button></div></div>
+      <div id="session-metrics" class="metric-grid"></div>
+      <div class="row">
+        <div id="session-views" class="segments" role="group" aria-label="会话视图">
+          <button type="button" data-view="connected" aria-pressed="true">已建立联系</button><button type="button" data-view="all" aria-pressed="false">全部扫描</button>
+        </div>
+        <label>筛选宿主<select id="session-filter"><option value="">全部宿主</option><option value="codex">Codex</option><option value="deepseek">DeepSeek Harness</option><option value="antigravity">Antigravity</option></select></label>
+      </div>
+      <div id="sessions"></div>
+    </section>
+    <section id="routing" class="section" hidden>
+      <div class="heading"><div><h2>分工配置</h2><p class="muted">保存后，三端读取同一版本的角色、模型和并发设置。</p></div><button type="button" id="save-routing" class="primary">保存分工</button></div>
+      <div class="panel fields">
+        <label>每个会话的普通排队上限<input type="number" id="max-queued" min="1" step="1" required></label>
+        <label>Codex 投递通道<select id="codex-transport">
+          <option value="resume">后台唤醒（resume）</option>
+          <option value="queue">桌面会话队列（queue）</option>
+        </select></label>
+      </div>
+      <div class="segments" id="routing-hosts" role="group" aria-label="分工宿主">
+        <button type="button" data-host="codex" aria-pressed="true">Codex（GPT）</button><button type="button" data-host="deepseek" aria-pressed="false">DeepSeek Harness（DSH）</button><button type="button" data-host="antigravity" aria-pressed="false">Antigravity（Gemini）</button>
+      </div>
+      <div class="panel"><div class="heading"><h3 id="role-heading">Codex 角色</h3><button type="button" id="add-role">添加角色</button></div><div id="role-list"></div>
+        <datalist id="role-presets"><option value="复盘与规范（Astra档）"></option><option value="代码实现与推理（Sol档）"></option><option value="视觉与界面复核（Terra档）"></option><option value="取证与检查（Luna档）"></option></datalist></div>
+      <div class="panel"><div class="heading"><h3>自定义模型</h3><button type="button" id="add-model">添加模型</button></div><div id="model-list"></div></div>
+    </section>
+    <section id="communications" class="section" hidden>
+      <div class="heading"><div><h2>沟通记录与工时</h2><p class="muted">时长只汇总有完整时间点的派发，缺失数据用“未知”表示。</p></div><button type="button" id="refresh-comms">刷新</button></div>
+      <div class="panel"><h3>会话工时</h3><div id="work-sessions"></div></div>
+      <div class="panel"><h3>任务时间线</h3><div id="task-list"></div><div class="actions"><button type="button" id="prev">上一页</button><span id="page" class="muted"></span><button type="button" id="next">下一页</button></div></div>
+    </section>
+    <section id="logs" class="section" hidden>
+      <div class="heading"><div><h2>运行日志</h2><p class="muted">事件元数据已脱敏。</p></div><button type="button" id="refresh-logs">刷新</button></div>
+      <div class="panel"><h3>告警与错误</h3><div id="alerts"></div></div><div class="panel"><h3>处理记录</h3><div id="audit"></div></div>
+    </section>
+    <section id="maintenance" class="section" hidden>
+      <div class="heading"><div><h2>缓存与清理</h2><p class="muted">预览后再确认。活跃任务与用户源码受到保护。</p></div><button type="button" id="refresh-cache">刷新</button></div>
+      <div class="panel gap">
+        <div class="fields">
+          <label>会话<select id="cache-session"><option value="">全部会话</option></select></label>
+          <label>时段<select id="cache-period"><option value="all">全部时段</option><option value="1h">1 小时前</option><option value="24h">24 小时前</option><option value="7d">7 天前</option><option value="30d">30 天前</option><option value="custom">自定义时段</option></select></label>
+          <label id="cache-from-field" hidden>起始时间<input id="cache-from" type="datetime-local"></label>
+          <label id="cache-to-field" hidden>结束时间<input id="cache-to" type="datetime-local"></label>
+        </div>
+        <div id="cache"></div><div class="actions"><button type="button" id="preview" class="primary">预览选中项目</button></div>
+      </div>
+      <div id="cleanup-preview" class="panel gap" hidden><h3>清理预览</h3><div id="cleanup-items"></div><div class="actions"><button type="button" id="apply-cleanup" class="danger">确认清理</button></div></div>
+    </section>
+  </div>
+</main>
+<dialog id="create-dialog">
+  <form id="create-form" class="gap">
+    <h2>新建会话</h2>
+    <div class="fields">
+      <label>宿主<select name="side"><option value="codex">Codex</option><option value="deepseek">DeepSeek Harness</option><option value="antigravity">Antigravity</option></select></label>
+      <label>标题<input name="title" required maxlength="200"></label>
+      <div class="picker"><label>模型<select name="model"></select></label><input id="create-custom-model" aria-label="自定义模型" maxlength="160" hidden></div>
+      <div class="picker"><label>推理强度<select name="reasoningEffort"></select></label><input id="create-custom-effort" aria-label="自定义推理强度" maxlength="80" hidden></div>
+      <label id="provider-field" hidden>DeepSeek 模型提供者<input name="modelProvider" list="provider-options" maxlength="160" placeholder="可选"><datalist id="provider-options"></datalist></label>
+      <label id="project-field" class="wide" hidden>Antigravity 项目编号<input name="projectId" maxlength="200"></label>
+      <label id="cwd-field" class="wide">工作目录<input name="cwd" list="cwd-options" maxlength="4096" placeholder="可选，本机绝对路径"><datalist id="cwd-options"></datalist></label>
+      <label class="wide">初始指令<textarea name="prompt" rows="4" maxlength="16000"></textarea></label>
+    </div>
+    <p id="default-model-note" class="muted" hidden>DeepSeek Harness 的选模操作可能同步更新宿主默认模型。</p>
+    <p id="codex-cli-note" class="muted">此处使用 codex exec 创建后台 CLI 线程，通过 resume 接收任务。需要在桌面侧栏看见会话时，请在 Codex Desktop 新建，再到“全部扫描”手动接入。</p>
+    <label class="checkbox-row"><input type="checkbox" name="consent" required> 我确认授权在所选宿主建立会话并使用以上设置</label>
+    <p id="create-error" class="error" role="alert"></p>
+    <div class="actions"><button type="button" id="cancel-create">取消</button><button type="submit" class="primary">确认新建</button></div>
+  </form>
+</dialog>
+<dialog id="confirm-dialog" aria-label="确认操作">
+  <form method="dialog" class="gap">
+    <p id="confirm-message"></p>
+    <div class="actions"><button value="cancel" autofocus>取消</button><button class="primary" value="confirm">确认</button></div>
+  </form>
+</dialog>
+<!-- agent-bridge-app-runtime -->
+<script nonce="__BRIDGE_NONCE__">
+function mountBridgeConsole(root, embedded) {
+  'use strict';
+  const $ = id => root.querySelector('#'+id);
+  const sideNames = {codex:'Codex',deepseek:'DeepSeek Harness',antigravity:'Antigravity'};
+  const states = {draft:'草稿',queued:'已入队',delivered:'已投递',awaiting_acceptance:'待验收',needs_changes:'待更正',blocked:'受阻',closed:'已闭环',released:'已释放',imported:'已导入'};
+  const cacheNames = {tasks:'DSH 任务归档',inbox:'Antigravity 已签收记录','codex-tasks':'Codex 运行缓存',routes:'失效待领路由'};
+  const customChoice = '__agent_bridge_custom__';
+  let activeTab = 'overview', sessionView = 'connected', routingHost = 'codex';
+  let rows = [], policy, catalog, offset = 0, plan, online = false, sessionRequest = 0, cacheRequest = 0, cleanupVersion = 0;
+  const notice = (message, error = false) => { const target = $('notice'); target.textContent = message; target.classList.toggle('error', error); };
+  const time = value => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN') : '—';
+  const elapsed = ms => ms === null || ms === undefined ? '未知' : ms < 60000 ? (ms/1000).toFixed(1) + ' 秒' : (ms/60000).toFixed(1) + ' 分钟';
+  const bytes = value => value < 1024 ? value + ' B' : value < 1048576 ? (value/1024).toFixed(1)+' KiB' : (value/1048576).toFixed(1)+' MiB';
+  function element(tag, value, css) {
+    const node = document.createElement(tag);
+    if (value instanceof Node) node.append(value);
+    else if (value !== null && value !== undefined) node.textContent = value;
+    if (css) node.className = css;
+    return node;
+  }
+  async function api(route, body) {
+    if (embedded) return embedded.api(route, body);
+    const post = body !== undefined;
+    const response = await fetch(new URL(route, new URL('./', location.href)), {
+      method: post ? 'POST' : 'GET', credentials: 'same-origin',
+      ...(post && { headers: {'content-type':'application/json'}, body: JSON.stringify(body) })
+    });
+    const result = await response.json();
+    if (!response.ok || result.ok !== true) throw Object.assign(new Error(result.error?.message || 'Hub 请求失败'), {code:result.error?.code});
+    return result.value;
+  }
+  async function perform(job) {
+    try { return await job(); } catch (error) { notice(error.message, true); }
+  }
+  function confirmAction(message) {
+    const dialog = $('confirm-dialog');
+    if (dialog.open) return Promise.resolve(false);
+    $('confirm-message').textContent = message;
+    dialog.returnValue = '';
+    dialog.showModal();
+    return new Promise(resolve => {
+      dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
+    });
+  }
+  function table(container, columns, data) {
+    if (!data.length) { container.replaceChildren(element('p','暂无记录','muted')); return; }
+    const head = element('tr');
+    for (const title of columns) head.append(element('th',title));
+    const thead = element('thead',head), tbody = element('tbody');
+    for (const values of data) {
+      const tr = element('tr');
+      for (const value of values) tr.append(element('td',value ?? '—'));
+      tbody.append(tr);
+    }
+    const tab = element('table');
+    tab.append(thead,tbody);
+    container.replaceChildren(element('div',tab,'table-wrap'));
+  }
+  function button(text, action) {
+    const control = element('button',text);
+    control.type = 'button'; control.addEventListener('click',action);
+    return control;
+  }
+  function holder(name, description) {
+    const node = element('div',element('strong',name),'title-cell');
+    if (description) node.append(element('small',description,'meta'));
+    return node;
+  }
+  async function releaseTasks(target, prompt) {
+    if (!await confirmAction(prompt)) return;
+    const { released } = await api('v2/console/tasks/release',{...target,userAuthorized:true});
+    await updateSessions();
+    if (activeTab === 'communications') await updateComms();
+    notice(released.length ? '已释放 '+released.length+' 项任务占用。' : '当前没有可释放的任务。');
+  }
+  function showSessions() {
+    const selected = $('session-filter').value;
+    const visible = rows.filter(row=>(sessionView==='all'||row.registered)&&(!selected||row.side===selected));
+    const tiles = [[sessionView==='all'?'已发现会话':'已建立联系',visible.length],['忙碌',visible.filter(x=>x.busy).length],
+      ['空闲',visible.filter(x=>x.registered&&!x.busy).length],['待闭环',visible.reduce((sum,x)=>sum+(x.unclosedCount||0),0)]];
+    $('session-metrics').replaceChildren(...tiles.map(([name,value])=>{
+      const node=element('div',element('p',name,'muted'),'metric');node.append(element('strong',value));return node;
+    }));
+    table($('sessions'),['会话','宿主','模型与推理强度','状态','发布者 / 占用任务','操作'],
+      visible.map(row=>[
+        holder(row.displayName,[row.projectName,row.agentId||row.sessionId].filter(Boolean).join(' · ')),sideNames[row.side],
+        element('span',row.modelLabel||'未知','model'),
+        element('span',!row.registered?'未接入':row.busy?'忙碌 · '+row.activeTaskCount:
+          row.unclosedCount?'空闲 · '+row.unclosedCount+' 待闭环':'空闲',row.busy?'tag busy':'tag'),
+        row.activeTask?holder(row.activeTask.ownerDisplayName,row.activeTask.title):'—',
+        !row.registered ? button('接入',()=>void perform(async()=>{
+          if(!await confirmAction('确认授权接入 '+sideNames[row.side]+' 的会话「'+row.displayName+'」？'))return;
+          const route=await api('v2/console/sessions/connect',{side:row.side,sessionId:row.sessionId,userAuthorized:true});
+          await updateSessions();
+          notice('已接入 '+route.displayName+'。');
+        })) : row.releasableTaskCount ? button('释放占用',()=>void perform(()=>releaseTasks({agentId:row.agentId},
+          '确认结束「'+row.displayName+'」已停下、卡住或待闭环的任务？进行中的任务和原有消息会保留。'))) : '—'
+      ]));
+  }
+  async function updateSessions() {
+    const request=++sessionRequest;
+    const result=await api('v2/console/sessions?view='+sessionView);
+    if(request===sessionRequest){rows=result.sessions;showSessions();}
+  }
+  function option(value,label=value) {
+    const node=element('option',label);node.value=value;return node;
+  }
+  const choiceValue = (select,input) => select.value===customChoice ? input.value : select.value;
+  function toggleCustom(select,input,focus=false) {
+    const custom=!select.disabled && select.value===customChoice;
+    input.hidden=input.disabled=!custom;
+    if(custom&&focus)input.focus();
+  }
+  function populateChoice(select,input,choices,value='',keepCustom=false) {
+    select.replaceChildren(option('','宿主默认'),...choices.map(item=>option(item.value,item.label)),option(customChoice,'自定义…'));
+    const known=choices.some(item=>item.value===value);
+    select.value=keepCustom||value&&!known?customChoice:value;
+    input.value=select.value===customChoice?value:'';
+    toggleCustom(select,input);
+  }
+  function modelOptions(side,includeDraft=false) {
+    const available=catalog?.sides.find(item=>item.side===side);
+    const choices=new Map((available?.models||[]).map(item=>[item.model,item]));
+    if(includeDraft) for(const item of policy.customModels.filter(item=>item.side===side&&item.model.trim())) {
+      choices.set(item.model,{...choices.get(item.model),...item});
+    }
+    return {available,choices,options:[...choices.values()].map(item=>({value:item.model,
+      label:item.displayName&&item.displayName!==item.model?item.displayName+' · '+item.model:item.model}))};
+  }
+  function effortOptions(available,model) {
+    const efforts=model?.reasoningEfforts?.length?model.reasoningEfforts:available?.reasoningEfforts||[];
+    return efforts.map(value=>({value,label:value}));
+  }
+  function showCatalog(reset=false) {
+    const form = $('create-form');
+    const side = form.elements.side.value;
+    const {available,choices,options}=modelOptions(side);
+    const modelSelect=form.elements.model, effortSelect=form.elements.reasoningEffort;
+    const modelInput=$('create-custom-model'), effortInput=$('create-custom-effort');
+    if(reset)populateChoice(modelSelect,modelInput,options);
+    const model=choices.get(choiceValue(modelSelect,modelInput));
+    effortSelect.disabled=available?.supportsCreateEffort===false||side==='antigravity';
+    populateChoice(effortSelect,effortInput,effortOptions(available,model),
+      reset?'':choiceValue(effortSelect,effortInput),!reset&&effortSelect.value===customChoice);
+    $('provider-options').replaceChildren(...(model?.providers||[]).map(provider=>{const node=element('option');node.value=provider;return node;}));
+    $('provider-field').hidden=side!=='deepseek';form.elements.modelProvider.disabled=side!=='deepseek';
+    $('default-model-note').hidden=side!=='deepseek';
+    $('project-field').hidden=side!=='antigravity';
+    form.elements.projectId.disabled=side!=='antigravity';
+    $('cwd-field').hidden=form.elements.cwd.disabled=side==='antigravity';
+    $('codex-cli-note').hidden=side!=='codex';
+    const directories=[...new Set(rows.filter(row=>row.side===side&&row.cwd).map(row=>row.cwd))];
+    $('cwd-options').replaceChildren(...directories.map(cwd=>{const option=element('option');option.value=cwd;return option;}));
+  }
+  function inputField(item,key,type='text') {
+    const node=element('input'); node.type=type; node.value=item[key]??''; node.setAttribute('aria-label',key);
+    if(type==='number'){node.min=1;node.max=100;}
+    node.addEventListener('input',()=>item[key]=type==='number'?Number(node.value):key==='reasoningEfforts'?node.value.split(/[,，]/u).map(x=>x.trim()).filter(Boolean):node.value);
+    return node;
+  }
+  function picker(label,update) {
+    const select=element('select'),input=element('input');
+    select.setAttribute('aria-label',label);input.setAttribute('aria-label','自定义'+label);
+    input.maxLength=label==='模型'?160:80;
+    select.addEventListener('change',()=>{toggleCustom(select,input,true);update(choiceValue(select,input));});
+    input.addEventListener('input',()=>update(choiceValue(select,input)));
+    const wrapper=element('div',select,'picker');wrapper.append(input);
+    return {select,input,wrapper};
+  }
+  function roleRow(item) {
+    const {available,choices,options}=modelOptions(item.side,true);
+    const effort=picker('推理强度',value=>item.reasoningEffort=value);
+    const setEffort=()=>populateChoice(effort.select,effort.input,effortOptions(available,choices.get(item.model)),
+      item.reasoningEffort,effort.select.value===customChoice);
+    const model=picker('模型',value=>{item.model=value;setEffort();});
+    populateChoice(model.select,model.input,options,item.model);
+    setEffort();
+    const role=inputField(item,'role');role.setAttribute('list','role-presets');
+    return [role,model.wrapper,effort.wrapper,inputField(item,'maxConcurrency','number'),inputField(item,'notes')];
+  }
+  function renderPolicy() {
+    $('max-queued').value=policy.maxQueuedPerTarget;
+    $('codex-transport').value=policy.codexTransport??'resume';
+    $('role-heading').textContent=sideNames[routingHost]+' 角色';
+    const remove=(list,index)=>button('移除',()=>{list.splice(index,1);renderPolicy();});
+    $('role-list').classList.add('editor');$('model-list').classList.add('editor');
+    table($('role-list'),['角色','模型','推理强度','并发上限','备注','操作'],policy.roles.flatMap((item,index)=>
+      item.side===routingHost?[[...roleRow(item),remove(policy.roles,index)]]:[]));
+    table($('model-list'),['模型','推理选项（逗号分隔）','操作'],policy.customModels.flatMap((item,index)=>
+      item.side===routingHost?[[inputField(item,'model'),inputField(item,'reasoningEfforts'),remove(policy.customModels,index)]]:[]));
+  }
+  async function updatePolicy() { [policy,catalog]=await Promise.all([api('v2/routing'),api('v2/models')]);renderPolicy(); }
+  const stats = m => [elapsed(m.queueMs),elapsed(m.workMs),m.stopCount,m.rollbackCount,m.timedWorkCount+'/'+m.dispatchCount];
+  function taskDetails(task) {
+    const details=element('details',element('summary',task.title+' · '+(states[task.state]||task.state)));
+    const route=key=>rows.find(row=>row.agentId===key)?.displayName||key;
+    details.append(element('p',route(task.ownerId)+' → '+route(task.recipientId)+' · 修订 '+task.revision,'muted'));
+    const m=task.metrics;
+    details.append(element('p','排队 '+elapsed(m.queueMs)+' · 工作 '+elapsed(m.workMs)+' · 停下 '+m.stopCount+' · 回滚 '+m.rollbackCount+' · 已计时 '+m.timedWorkCount+'/'+m.dispatchCount,'muted'));
+    if (task.releaseAvailable) details.append(button('结束任务',()=>void perform(()=>releaseTasks(
+      {taskId:task.id,expectedRevision:task.revision},
+      '确认结束「'+task.title+'」在桥接中的任务并释放占用？原有消息、执行进程及验收记录会保留。'))));
+    const lines=[
+      {at:task.updatedAt,title:'当前正文 · '+(task.replyRequired?'需要回复':'无需回复'),body:task.content},
+      ...(task.history||[]).map(item=>({at:item.at,title:'修订 '+item.revision+' · '+item.kind,
+        body:[item.reason,item.content,item.completion?.evidence,item.rejection?.evidence,...Object.values(item.confirmations||{}).map(entry=>entry.evidence)].filter(Boolean).join('\n')})),
+      ...(task.replies||[]).map(item=>({at:item.at,title:'主动回报 · 原修订 '+item.replyToRevision+' · '+route(item.ownerId),body:item.content})),
+      ...(task.events||[]).map(item=>({at:item.at,
+        title:item.type === 'released' ? '本机操作员释放占用 · r'+item.revision :
+          item.type+' · r'+item.revision+' · '+item.phase+(item.errorCode?' · '+item.errorCode:''),
+        body:item.type === 'released' ? '' : item.replyRequired?'需要回复':'无需回复'})),
+      ...(task.completion?[{at:task.completion.at,title:'提交验收',body:task.completion.evidence}]:[]),
+      ...Object.entries(task.confirmations||{}).map(([id,item])=>({at:item.at,title:'确认 · '+route(id),body:item.evidence})),
+      ...(task.rejection?[{at:task.rejection.at,title:'退回更正',body:task.rejection.evidence}]:[]),
+      ...(task.blocked?[{at:task.blocked.at,title:'受阻',body:task.blocked.reason}]:[])
+    ];
+    const list=element('ol',null,'timeline');
+    for(const item of lines.sort((a,b)=>String(a.at).localeCompare(String(b.at)))){
+      const li=element('li',element('strong',item.title));li.append(element('small',time(item.at),'meta'));
+      if(item.body)li.append(element('p',item.body,'content'));list.append(li);
+    }
+    details.append(list);return details;
+  }
+  async function updateComms() {
+    const result=await api('v2/communications?offset='+offset+'&limit=10');
+    table($('work-sessions'),['接收会话','任务数','排队时长','工作时长','停下','回滚','已计时/派发'],result.sessions.map(item=>[
+      rows.find(row=>row.agentId===item.agentId)?.displayName||item.agentId,item.tasks,...stats(item)
+    ]));
+    $('task-list').replaceChildren(...(result.tasks.length?result.tasks.map(taskDetails):[element('p','暂无任务','muted')]));
+    $('page').textContent=result.total?String(offset+1)+'–'+Math.min(offset+10,result.total)+' / '+result.total:'0';
+    $('prev').disabled=offset===0;$('next').disabled=offset+10>=result.total;
+  }
+  function logTask(item) {
+    const {taskTitle,taskId,ownerDisplayName,senderDisplayName,recipientDisplayName}=item;
+    const sender=ownerDisplayName||senderDisplayName;
+    const path=sender&&recipientDisplayName?sender+' → '+recipientDisplayName:recipientDisplayName||sender;
+    if(!taskTitle&&!taskId&&!path)return '—';
+    const cell=holder(taskTitle||path||'任务标题未记录',taskTitle?path:null);
+    if(taskId)cell.append(element('small',taskId,'meta'));
+    return cell;
+  }
+  function logSession(item) {
+    if(item.sessionId&&item.sessionDisplayName)return holder(item.sessionDisplayName,item.sessionId);
+    if(item.actorDisplayName)return holder(item.actorDisplayName,item.actorId);
+    const id=item.sessionId||item.actorId||item.recipientId;
+    return item.sessionDisplayName?holder(item.sessionDisplayName,id):id?element('small',id,'meta'):'—';
+  }
+  function logError(item) {
+    if(!item.errorCode)return '—';
+    return holder((item.errorDescription||'错误')+'（'+item.errorCode+'）',item.reasonSummary);
+  }
+  function logStage(item) {
+    const raw=item.state||item.status;
+    return item.stateLabel?holder(item.stateLabel,raw):raw;
+  }
+  function logEvent(item) {
+    const raw=item.direction||item.side;
+    return item.eventLabel?holder(item.eventLabel,raw):raw;
+  }
+  async function updateLogs() {
+    const {audit,log,alerts}=await api('v2/logs');
+    table($('alerts'),['时间','任务','会话','修订','事件','阶段','错误说明'],alerts.map(item=>
+      [time(item.at),logTask(item),logSession(item),item.revision,logEvent(item),logStage(item),logError(item)]));
+    table($('audit'),['时间','事件','任务','会话','阶段','错误说明'],(audit??log).map(item=>
+      [time(item.at),logEvent(item),logTask(item),logSession(item),logStage(item),logError(item)]));
+  }
+  function invalidateCleanup() {
+    cleanupVersion++;
+    plan=undefined;
+    $('cleanup-preview').hidden=true;
+  }
+  function cleanupFilters() {
+    const period=$('cache-period').value;
+    const selected=$('cache-session').value;
+    const filter={period};
+    if(selected) [filter.side,filter.sessionId]=JSON.parse(selected);
+    if(period==='custom'){
+      if(!$('cache-from').value&&!$('cache-to').value)throw new Error('请至少选择一个起止时间。');
+      for(const field of ['from','to'])if($('cache-'+field).value)filter[field]=new Date($('cache-'+field).value).toISOString();
+    }
+    return filter;
+  }
+  async function updateCache() {
+    const checked=new Set(Array.from($('cache').querySelectorAll('input:checked')).map(input=>input.value));
+    const filter=cleanupFilters();
+    const request=++cacheRequest;
+    const version=cleanupVersion;
+    const {categories,sessions}=await api('v2/maintenance?'+new URLSearchParams(filter));
+    if(request!==cacheRequest||version!==cleanupVersion)return;
+    const select=$('cache-session'), saved=select.value, savedLabel=select.selectedOptions[0]?.textContent;
+    select.replaceChildren(option('','全部会话'),...sessions.map(row=>option(JSON.stringify([row.side,row.sessionId]),
+      row.displayName+' · '+sideNames[row.side])));
+    if(saved && !Array.from(select.options).some(item=>item.value===saved))select.append(option(saved,savedLabel));
+    select.value=saved;
+    table($('cache'),['选择','项目','总记录','占用','可清理','可释放'],categories.map(item=>{
+      const check=element('input');check.type='checkbox';check.value=item.category;check.checked=checked.has(item.category);
+      check.setAttribute('aria-label','选择'+cacheNames[item.category]);
+      check.addEventListener('change',invalidateCleanup);
+      return [check,cacheNames[item.category],item.count,bytes(item.bytes),item.eligibleCount,bytes(item.eligibleBytes)];
+    }));
+  }
+  const updates={overview:updateSessions,routing:updatePolicy,communications:updateComms,logs:updateLogs,maintenance:updateCache};
+  async function openTab(tab) {
+    activeTab=tab;
+    for(const name of Object.keys(updates))$(name).hidden=name!==tab;
+    for(const control of $('navigation').querySelectorAll('button')) {
+      if(control.dataset.tab===tab)control.setAttribute('aria-current','page');else control.removeAttribute('aria-current');
+    }
+    notice('');await updates[tab]();
+  }
+  async function connect(ticket) {
+    if(ticket)await api('ui/login',{ticket});
+    await updateSessions();
+    online=true;$('login').hidden=true;$('panels').hidden=false;$('navigation').hidden=false;$('connection').textContent='本机 Hub 已连接';notice('');
+  }
+  $('login').addEventListener('submit',event=>{event.preventDefault();const field=event.currentTarget.elements.proof;const proof=field.value;field.value='';
+    void perform(async()=>{await api('ui/login',{proof});await connect();});});
+  for(const control of $('navigation').querySelectorAll('button'))control.addEventListener('click',()=>void perform(()=>openTab(control.dataset.tab)));
+  $('session-filter').addEventListener('change',showSessions);
+  for(const control of $('session-views').querySelectorAll('button'))control.addEventListener('click',()=>void perform(async()=>{
+    sessionView=control.dataset.view;
+    for(const button of $('session-views').querySelectorAll('button'))button.setAttribute('aria-pressed',String(button===control));
+    showSessions();await updateSessions();
+  }));
+  $('refresh-sessions').onclick=()=>void perform(updateSessions);
+  $('refresh-comms').onclick=()=>void perform(updateComms);
+  $('refresh-logs').onclick=()=>void perform(updateLogs);
+  $('refresh-cache').onclick=()=>void perform(updateCache);
+  $('prev').onclick=()=>void perform(async()=>{offset=Math.max(0,offset-10);await updateComms();});
+  $('next').onclick=()=>void perform(async()=>{offset+=10;await updateComms();});
+  for(const control of $('routing-hosts').querySelectorAll('button'))control.addEventListener('click',()=>{
+    if(!policy)return;
+    routingHost=control.dataset.host;
+    for(const button of $('routing-hosts').querySelectorAll('button'))button.setAttribute('aria-pressed',String(button===control));
+    renderPolicy();
+  });
+  $('add-role').onclick=()=>{if(policy){policy.roles.push({role:'',side:routingHost,model:'',reasoningEffort:'',maxConcurrency:1,notes:''});renderPolicy();}};
+  $('add-model').onclick=()=>{if(policy){policy.customModels.push({side:routingHost,model:'',reasoningEfforts:[]});renderPolicy();}};
+  $('max-queued').oninput=()=>{policy.maxQueuedPerTarget=$('max-queued').valueAsNumber;};
+  $('codex-transport').onchange=()=>{policy.codexTransport=$('codex-transport').value;};
+  $('save-routing').onclick=()=>void perform(async()=>{
+    if(!policy||!$('max-queued').reportValidity())return;
+    policy=await api('v2/routing',{roles:policy.roles,customModels:policy.customModels,maxQueuedPerTarget:policy.maxQueuedPerTarget,
+      codexTransport:$('codex-transport').value,expectedRevision:policy.revision});
+    renderPolicy();notice('已保存分工配置。');
+  });
+  $('open-create').onclick=()=>void perform(async()=>{
+    catalog=await api('v2/models');$('create-form').reset();$('create-error').textContent='';showCatalog(true);$('create-dialog').showModal();
+  });
+  $('cancel-create').onclick=()=>$('create-dialog').close();
+  const createFields=$('create-form').elements;
+  createFields.side.addEventListener('change',()=>showCatalog(true));
+  createFields.model.addEventListener('change',()=>{toggleCustom(createFields.model,$('create-custom-model'),true);showCatalog();});
+  createFields.reasoningEffort.addEventListener('change',()=>toggleCustom(createFields.reasoningEffort,$('create-custom-effort'),true));
+  $('create-custom-model').addEventListener('input',()=>showCatalog());
+  $('create-form').addEventListener('submit',async event=>{
+    event.preventDefault();const form=event.currentTarget;const submit=form.querySelector('[type=submit]');
+    const data=Object.fromEntries(new FormData(form));delete data.consent;data.userAuthorized=form.elements.consent.checked;
+    data.model=choiceValue(createFields.model,$('create-custom-model')).trim();
+    if(!createFields.reasoningEffort.disabled)data.reasoningEffort=choiceValue(createFields.reasoningEffort,$('create-custom-effort')).trim();
+    if((createFields.model.value===customChoice&&!data.model)||
+      (!createFields.reasoningEffort.disabled&&createFields.reasoningEffort.value===customChoice&&!data.reasoningEffort)){
+      $('create-error').textContent='请输入选择的自定义模型或推理强度。';return;
+    }
+    submit.disabled=true;$('create-error').textContent='';
+    try{const route=await api('v2/session/create',data);$('create-dialog').close();
+      notice('已建立并登记 '+route.displayName+'。'+(route.warnings||[]).join(' '),Boolean(route.warnings?.length));await updateSessions();}
+    catch(error){$('create-error').textContent=error.message;}finally{submit.disabled=false;}
+  });
+  for(const field of ['cache-session','cache-period','cache-from','cache-to'])$(field).addEventListener('change',()=>{
+    invalidateCleanup();
+    const custom=$('cache-period').value==='custom';
+    $('cache-from-field').hidden=$('cache-to-field').hidden=!custom;
+    if(!custom||$('cache-from').value||$('cache-to').value)void perform(updateCache);
+  });
+  $('preview').onclick=()=>void perform(async()=>{
+    const categories=Array.from($('cache').querySelectorAll('input:checked')).map(input=>input.value);
+    if(!categories.length){notice('请至少选择一个清理项目。',true);return;}
+    const filters=cleanupFilters();
+    invalidateCleanup();
+    const version=cleanupVersion;
+    const preview=await api('v2/maintenance/cleanup',{action:'preview',categories,...filters});
+    if(version!==cleanupVersion)return;
+    plan={...preview,filters};
+    const records=preview.categories.flatMap(item=>item.entries);
+    table($('cleanup-items'),['选择','所属会话','类别','时间戳','占用','记录'],records.map(entry=>{
+      const check=element('input');check.type='checkbox';check.checked=true;check.setAttribute('aria-label','选择记录 '+entry.id);
+      check.value=JSON.stringify({category:entry.category,id:entry.id});
+      check.addEventListener('change',()=>{$('apply-cleanup').disabled=!$('cleanup-items').querySelector('input:checked');});
+      return [check,holder(entry.displayName,sideNames[entry.side]),cacheNames[entry.category],time(entry.timestamp),bytes(entry.bytes),entry.id];
+    }));
+    $('cleanup-preview').hidden=false;$('apply-cleanup').disabled=!records.length;
+    if(preview.categories.some(item=>item.eligibleCount>item.entries.length))notice('预览仅列出各类别前 250 条，可继续缩小时段。');
+  });
+  $('apply-cleanup').onclick=()=>void perform(async()=>{
+    const entries=Array.from($('cleanup-items').querySelectorAll('input:checked')).map(input=>JSON.parse(input.value));
+    if(!plan||!entries.length)return;
+    const {previewId,filters}=plan;
+    if(!await confirmAction('确认清理选中的 '+entries.length+' 条缓存记录？')||plan?.previewId!==previewId)return;
+    $('apply-cleanup').disabled=true;
+    try {
+      const result=await api('v2/maintenance/cleanup',{action:'apply',previewId,confirmed:true,entries,...filters});
+      invalidateCleanup();await updateCache();notice('已清理 '+result.categories.reduce((sum,item)=>sum+item.removed,0)+' 条记录。');
+    } catch(error) {
+      invalidateCleanup();throw error;
+    }
+  });
+  let linkExpiry;
+  if(embedded){
+    if(embedded.externalLabel)$('open-browser').textContent=embedded.externalLabel;
+    $('open-browser').hidden=false;
+    $('open-browser').onclick=()=>void perform(async()=>{
+      const link=$('browser-link');
+      link.hidden=true;
+      const {url,expiresInSeconds}=await api('v2/console/access',{});
+      if(await embedded.openLink(url).catch(()=>false))return;
+      link.href=url;link.hidden=false;
+      clearTimeout(linkExpiry);
+      linkExpiry=setTimeout(()=>{if(link.href===url){link.hidden=true;link.removeAttribute('href');}},expiresInSeconds*1000);
+    });
+    connect().catch(error=>notice(error.message,true));
+  }else{
+    const ticket=new URLSearchParams(location.hash.slice(1)).get('ticket');
+    if(location.hash)history.replaceState(null,'',location.pathname);
+    connect(ticket).catch(error=>{$('login').hidden=false;if(ticket)notice(error.message,true);});
+  }
+  const refresh=setInterval(()=>{if(online&&activeTab==='overview'&&sessionView==='connected'&&!document.hidden&&!$('create-dialog').open)void perform(updateSessions);},5000);
+  return ()=>{clearInterval(refresh);clearTimeout(linkExpiry);};
+}
+mountBridgeConsole(document, window.agentBridgeApp);
+</script>
+</body>
+</html>

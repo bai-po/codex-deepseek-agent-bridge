@@ -49,7 +49,7 @@ async function createFixture(t) {
     config: { prefix: '/agent-bridge', stateDir, autoNotify: false },
     codexRef: { client: codexClient, toolRegistrationErrors: { codexTools: null, lifecycleTools: null } },
     logger: { info() {}, warn() {} },
-    version: '2.0.0',
+    version: '2.0.2',
   });
   await bridge.init();
   const server = createServer(bridge.handle);

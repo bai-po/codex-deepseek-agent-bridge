@@ -1,6 +1,6 @@
 {
   "name": "deepseek-bridge",
-  "version": "2.0.0",
+  "version": "2.0.2",
   "description": "本地三端任务桥（Codex ⇄ DeepSeek Harness ⇄ Antigravity）：支持真实会话标题发现、授权自动打通、独立中枢、目标停下提示与防无限回滚熔断。",
   "author": {
     "name": "Agent Bridge contributors"

@@ -6,7 +6,7 @@ import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const packageDir=process.env.DSH_TOOLS_PACKAGE_DIR;
-test('all seven plugin tool schemas pass the installed DSH host assertion', {skip:packageDir ? false : 'DSH_TOOLS_PACKAGE_DIR must point to the installed @deepseek-ai/dsh-tools package'}, async()=>{
+test('all eight plugin tool schemas pass the installed DSH host assertion', {skip:packageDir ? false : 'DSH_TOOLS_PACKAGE_DIR must point to the installed @deepseek-ai/dsh-tools package'}, async()=>{
   const hostPackage=JSON.parse(await readFile(join(packageDir,'package.json'),'utf8'));
   const hostEntry=pathToFileURL(join(packageDir,'lib','index.js')).href;
   const stubs={
@@ -55,7 +55,7 @@ test('all seven plugin tool schemas pass the installed DSH host assertion', {ski
     registerLifecycleTools(ctx,bridge);
 
     assert.deepEqual(definitions.map(item=>item.name).sort(),[
-      'bridge_agent','bridge_manual','bridge_task',
+      'bridge_agent','bridge_manual','bridge_routing','bridge_task',
       'bridge_status','codex_result','codex_task','codex_threads'
     ].sort());
     for(const definition of definitions){

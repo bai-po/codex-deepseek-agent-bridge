@@ -24,6 +24,7 @@ export function createStore({ stateDir, logger = console }) {
   let token
   let saveTimer
   let pendingTasks
+  let taskWrites = Promise.resolve()
 
   const ensureDir = async () => {
     await mkdir(stateDir, { recursive: true })
@@ -52,6 +53,17 @@ export function createStore({ stateDir, logger = console }) {
       /* Windows ACLs already keep the file in the user profile */
     }
     return created
+  }
+
+  function flushTasks() {
+    clearTimeout(saveTimer)
+    saveTimer = undefined
+    const snapshot = pendingTasks
+    pendingTasks = undefined
+    if (snapshot === undefined) return taskWrites
+    const work = taskWrites.then(() => atomicWrite(tasksPath, JSON.stringify({ version: 1, tasks: snapshot }, null, 2) + '\n'))
+    taskWrites = work.catch(error => logger.warn?.('agent-bridge: could not persist task archive (' + error.code + ')'))
+    return work
   }
 
   const store = {
@@ -90,15 +102,7 @@ export function createStore({ stateDir, logger = console }) {
     saveTasks(tasks) {
       pendingTasks = tasks.slice(0, TASK_LIMIT)
       if (saveTimer !== undefined) return
-      saveTimer = setTimeout(() => {
-        saveTimer = undefined
-        const snapshot = pendingTasks
-        pendingTasks = undefined
-        if (snapshot === undefined) return
-        atomicWrite(tasksPath, `${JSON.stringify({ version: 1, tasks: snapshot }, null, 2)}\n`).catch((error) => {
-          logger.warn?.(`agent-bridge: could not persist tasks: ${String(error)}`)
-        })
-      }, 250)
+      saveTimer = setTimeout(() => void flushTasks().catch(() => {}), 250)
       saveTimer.unref?.()
     },
 
@@ -111,21 +115,8 @@ export function createStore({ stateDir, logger = console }) {
       }
     },
 
-    async close() {
-      if (saveTimer !== undefined) {
-        clearTimeout(saveTimer)
-        saveTimer = undefined
-        const snapshot = pendingTasks
-        pendingTasks = undefined
-        if (snapshot !== undefined) {
-          try {
-            await atomicWrite(tasksPath, `${JSON.stringify({ version: 1, tasks: snapshot }, null, 2)}\n`)
-          } catch {
-            /* best-effort flush */
-          }
-        }
-      }
-    },
+    flushTasks,
+    async close() { await flushTasks().catch(() => {}) },
   }
 
   return store

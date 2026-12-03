@@ -30,7 +30,9 @@ DeepSeek profile 修改 dependencies 的 dsh-agent-bridge link 与 dsh.profile.b
 
 ## 重启后的无害检查与真实验收
 
-在各宿主核对加载版本和实际工具。Codex 使用 `deepseek_status`，Antigravity 和 DeepSeek 使用 `bridge_status`。独立模式下 `health.hubMode` 应为 `standalone`，`health.readPolicy` 应为 `push-only-until-closed`。DSH 离线时可先验收 Codex ⇄ Antigravity；涉及 DSH 的投递需要在线 peer。
+在各宿主核对加载版本和实际工具。Codex 使用 `deepseek_status`，Antigravity 和 DeepSeek 使用 `bridge_status`。独立模式下 `health.hubMode` 应为 `standalone`，`health.readPolicy` 应为 `open-local`。DSH 离线时可先验收 Codex ⇄ Antigravity；涉及 DSH 的投递需要在线 peer。
+
+使用 `bridge_routing(action="console")` 生成一次性本机入口。Antigravity 的后台收件脚本位于插件目录的 `watch-inbox.mjs`，由目标会话的 AGY 后台任务调用。
 
 发起方用真实当前会话 `register`。用 `discover` 核对目标的会话标题，目标尚未登记时，经用户授权后用 `connect` 和 `userAuthorized: true` 建立路由。接收者在自己的会话 `claim` 或首次 `register` 领取密钥。选择测试标记，核对到达和主动回信，再分别验证同一修订的两方确认与终止通知。面向用户用 `displayName` 说明结果。硬故障告警和闭环通知都带 `replyRequired=false`，告警只含状态元数据。
 

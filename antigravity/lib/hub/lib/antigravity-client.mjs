@@ -4,6 +4,7 @@ import { request } from 'node:http';
 import { join } from 'node:path';
 import { loopbackHttpUrl, SIDE_PREFIX } from './contracts.mjs';
 import { DELIVERY_RULES_HINT } from './rules.mjs';
+import { matchesCleanupRecord } from './util.mjs';
 
 const pending = record => record.state === 'queued';
 const notFound = () => Object.assign(new Error('此收件箱中没有该消息'), { code: 'inbox/not-found', status: 404 });
@@ -82,7 +83,7 @@ export function createAntigravityClient({ stateDir }) {
     };
   }
 
-  async function deliver({ target, owner, sender = owner, task, eventId, header, rulesHint, content, replyRequired }) {
+  async function deliver({ target, owner, sender = owner, task, eventId, header, rulesHint, content, replyRequired, deliveryMode }) {
     if (target.side !== 'antigravity' || !target.id.startsWith(SIDE_PREFIX.antigravity)) {
       throw Object.assign(new Error('Antigravity 投递要求已注册的 AG- 接收方'), { definitive: true });
     }
@@ -98,9 +99,10 @@ export function createAntigravityClient({ stateDir }) {
       rulesHint: rulesHint ?? (replyRequired ? DELIVERY_RULES_HINT : '本任务已闭环，后续无需回复。'),
       content,
       pushedAt: new Date().toISOString(),
+      ...(deliveryMode === 'steer' && { priority: 'steer' }),
     };
     const delivery = (async () => {
-      const accepted = await postEnvelope(target.deliveryEndpoint, envelope);
+      const accepted = deliveryMode !== 'steer' && await postEnvelope(target.deliveryEndpoint, envelope);
       const record = {
         messageId,
         recipientId: target.id,
@@ -122,13 +124,41 @@ export function createAntigravityClient({ stateDir }) {
   }
 
   function list({ actorId, limit = 20, includeAcked = false }) {
+    const urgent = [];
     const messages = [];
     for (const record of records.values()) {
       if (record.recipientId !== actorId || !record.envelope || (!includeAcked && !pending(record))) continue;
-      messages.push(structuredClone({ ...record.envelope, acknowledgedAt: record.acknowledgedAt ?? null }));
-      if (messages.length >= limit) break;
+      const group = record.envelope.priority === 'steer' ? urgent : messages;
+      if (group.length < limit) group.push(record);
+      if (urgent.length >= limit) break;
     }
-    return messages;
+    return [...urgent, ...messages].slice(0, limit).map(record =>
+      structuredClone({ ...record.envelope, acknowledgedAt: record.acknowledgedAt ?? null }));
+  }
+
+  function pendingSteer(actorId) {
+    let count = 0;
+    for (const record of records.values()) {
+      if (record.recipientId === actorId && pending(record) && record.envelope?.priority === 'steer') count++;
+    }
+    return count;
+  }
+
+  function inspect(actorId, limit = 0) {
+    let count = 0, steerCount = 0;
+    const version = limit > 0 ? createHash('sha256') : null;
+    const urgent = [], ordinary = [];
+    for (const record of records.values()) {
+      if (record.recipientId !== actorId || !pending(record) || !record.envelope) continue;
+      count++;
+      version?.update(record.messageId + '\0');
+      const steer = record.envelope.priority === 'steer';
+      if (steer) steerCount++;
+      const group = steer ? urgent : ordinary;
+      if (group.length < limit) group.push({ messageId: record.messageId, header: record.envelope.header });
+    }
+    return { count, steerCount, messages: [...urgent, ...ordinary].slice(0, limit),
+      ...(version && { version: version.digest('hex') }) };
   }
 
   function wait({ actorId, waitMs = 30_000, limit, signal }) {
@@ -173,10 +203,27 @@ export function createAntigravityClient({ stateDir }) {
     return [...records.values()].filter(pending).length;
   }
 
+  async function maintenance(protectedTasks, protectedIds, selected) {
+    const canRemove = record => Boolean(record.acknowledgedAt && !protectedIds.has(record.messageId) &&
+      !protectedTasks.has(record.envelope?.header?.taskId));
+    const describe = source => [...source.values()].map(record => ({
+      id: record.messageId, side: 'antigravity', agentId: record.recipientId,
+      timestamp: record.acknowledgedAt ?? record.updatedAt,
+      bytes: Buffer.byteLength(JSON.stringify(record)), eligible: canRemove(record),
+    }));
+    if (!selected) return { records: describe(records), removed: 0 };
+    return commit(next => {
+      const records = describe(next);
+      const removing = records.filter(record => record.eligible && matchesCleanupRecord(record, selected));
+      for (const record of removing) next.delete(record.id);
+      return { records, removed: removing.length };
+    });
+  }
+
   function dispose() {
     disposed = true;
     for (const listeners of waiters.values()) for (const wake of listeners) wake();
   }
 
-  return { init, deliver, list, wait, ack, status, pendingCount, dispose };
+  return { init, deliver, list, wait, ack, status, pendingCount, pendingSteer, inspect, maintenance, dispose };
 }

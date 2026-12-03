@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loopbackHttpUrl } from './contracts.mjs';
 
@@ -64,9 +64,12 @@ export async function discoverHub(stateDir, timeoutMs = 500) {
   return undefined;
 }
 
-export async function withHubStartupLock(stateDir, operation, timeoutMs = 4000) {
-  await mkdir(stateDir, { recursive: true });
-  const lock = join(stateDir, 'hub-start.lock');
+export function withHubStartupLock(stateDir, operation, timeoutMs) {
+  return withLocalLock(join(stateDir, 'hub-start.lock'), operation, timeoutMs);
+}
+
+export async function withLocalLock(lock, operation, timeoutMs = 4000) {
+  await mkdir(dirname(lock), { recursive: true });
   const claim = `${lock}.${randomUUID()}.tmp`;
   const owner = `${process.pid}\n${randomUUID()}\n`;
   await writeFile(claim, owner, { flag: 'wx', mode: 0o600 });
@@ -90,7 +93,7 @@ export async function withHubStartupLock(stateDir, operation, timeoutMs = 4000) 
           if (error.code === 'ESRCH' && await readLock() === current) await rm(lock, { force: true });
         }
       }
-      if (Date.now() >= deadline) throw Object.assign(new Error('Agent Bridge startup lock timed out'), { code: 'bridge/not-ready' });
+      if (Date.now() >= deadline) throw Object.assign(new Error('Agent Bridge lock timed out'), { code: 'bridge/not-ready' });
       await delay(40);
     }
     try { return await operation(); }

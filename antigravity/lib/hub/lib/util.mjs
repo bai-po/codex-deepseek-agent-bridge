@@ -52,3 +52,10 @@ export function normalizePath(value) {
 export function isoNow() {
   return new Date().toISOString()
 }
+export function cleanupRecordStamp(record) {
+  return JSON.stringify([record.side ?? null, record.sessionId ?? null, record.agentId ?? null, record.timestamp ?? null]);
+}
+
+export function matchesCleanupRecord(record, selected) {
+  return selected instanceof Set ? selected.has(record.id) : selected?.get(record.id) === cleanupRecordStamp(record);
+}

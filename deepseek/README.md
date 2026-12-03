@@ -1,9 +1,12 @@
 # Agent Bridge — DeepSeek版
 
-此目录是 Agent Bridge v2.0.0 的 DeepSeek Harness 插件。它让 Harness 会话与 Codex 或 Antigravity 互发任务。Harness 可运行内嵌 Hub，也可接入同一状态目录中已运行的独立 Hub。仅使用 Codex 和 Antigravity 时，Harness 可以关闭。
+此目录是 Agent Bridge v2.0.2 的 DeepSeek Harness 插件。它让 Harness 会话与 Codex 或 Antigravity 互发任务。Harness 可运行内嵌 Hub，也可接入同一状态目录中已运行的独立 Hub。仅使用 Codex 和 Antigravity 时，Harness 可以关闭。
+
+在支持 Client 插件的 DeepSeek Desktop 中，从左侧栏点击 **Agent Bridge 控制台**，在主内容区打开。右侧栏的同名入口可快捷跳转。也可在对话里说“打开后台”或“打开控制台”，宿主 Agent 会通过 `bridge_routing(action="console")` 返回可点击的一次性链接。
 
 - [安装、升级、卸载与回滚](../docs/INSTALL.md)
 - [本端 agent 使用手册](MANUAL.md)
+- [本端协作技能](skills/agent-bridge/SKILL.md)
 - [任务协议与示例](../docs/USAGE.md)
 - [Codex版](../codex/)
 

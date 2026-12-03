@@ -1,10 +1,58 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';import {mkdir,mkdtemp,readFile,rm} from 'node:fs/promises';import {join,resolve} from 'node:path';
 import {createLifecycle} from '../shared/lifecycle.mjs';
+import {createHash} from 'node:crypto';
+import {writeFile} from 'node:fs/promises';
+
+test('occupancy expires without progress even after a start, while fresh activity keeps the lease', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-01-01T00:00:00Z') });
+  const { a, b, opts } = await fixture(t);
+  const app = createLifecycle({ ...opts, busyStaleMs: 100, readReceipt: async ({ receipt }) => receipt });
+  await app.init();
+  const competing = await app.command('agent', { action: 'register', side: 'antigravity', sessionId: 'competing' });
+  const send = (actor, requestId) => app.command('task', { action: 'send', actorId: actor.id, agentKey: actor.agentKey,
+    recipientId: b.id, requestId, content: requestId });
+  const status = () => app.command('agent', { action: 'get', agentId: b.id });
+  const wait = () => app.inboxReminderContext(a.id, [], true).awaitingCount;
+
+  const legacy = await send(a, 'unconsumed legacy message');
+  t.mock.timers.tick(40);
+  const running = await send(a, 'dispatched run');
+  t.mock.timers.tick(50);
+  await app.recordRuntime({ taskId: running.id, eventId: running.events[0].id, phase: 'start' });
+  t.mock.timers.tick(10);
+  assert.equal((await status()).activeTaskCount, 1);
+  assert.equal(wait(), 1, 'the queued legacy dispatch has expired while the recent runtime start is active');
+  await assert.rejects(send(competing, 'after stale'), { code: 'recipient/busy' });
+  await app.command('task', { action: 'refresh', taskId: legacy.id, actorId: a.id, agentKey: a.agentKey });
+  assert.equal((await status()).activeTaskCount, 1, 'a manual refresh with the same receipt is not transport progress');
+
+  t.mock.timers.tick(90);
+  assert.equal((await status()).busy, false);
+  assert.equal((await status()).unclosedCount, 2);
+  assert.equal(wait(), 0);
+  assert.equal((await send(competing, 'after stale')).state, 'queued');
+});
+
 async function fixture(context){await mkdir(resolve('work/test-state'),{recursive:true});const dir=await mkdtemp(resolve('work/test-state/case-'));context.after(()=>rm(dir,{recursive:true,force:true}));let sent=[];const opts={file:join(dir,'lifecycle.json'),deliver:async x=>{sent.push(x);return {state:'queued',transportTaskId:'transport-'+sent.length}},lookupLegacy:async()=>({title:'old',content:'legacy-content',state:'done'})};const app=createLifecycle(opts);await app.init();const a=await app.command('agent',{action:'register',side:'codex',sessionId:'chat-a',alias:'Sol'}),b=await app.command('agent',{action:'register',side:'deepseek',sessionId:'chat-b',alias:'鲸'});return {app,a,b,sent,opts,dir,task:()=>app.command('task',{action:'create',actorId:a.id,agentKey:a.agentKey,recipientId:b.id,title:'review',content:'real task'})};}
 test('stable per-session identities and self-selected number cannot collide',async context=>{const f=await fixture(context);assert.match(f.a.id,/^CX-/);assert.equal((await f.app.command('agent',{action:'register',side:'codex',sessionId:'chat-a'})).id,f.a.id);await assert.rejects(f.app.command('agent',{action:'register',side:'codex',sessionId:'chat-other',agentId:f.a.id}),/conflict|占用/);const restart=createLifecycle(f.opts);await restart.init();assert.equal((await restart.command('agent',{action:'get',agentId:f.a.id})).sessionId,'chat-a');});
 test('list-existing task edit uses revision and ownership',async context=>{const f=await fixture(context),t=await f.task();assert.equal((await f.app.command('task',{action:'list',actorId:f.a.id,agentKey:f.a.agentKey})).tasks.length,1);const e=await f.app.command('task',{action:'edit',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:1,content:'changed'});assert.equal(e.revision,2);await assert.rejects(f.app.command('task',{action:'edit',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:1,content:'stale'}),/revision|修订/);await assert.rejects(f.app.command('task',{action:'edit',actorId:f.b.id,agentKey:f.b.agentKey,taskId:t.id,expectedRevision:2,content:' чужое'}),/owner|归属/);});
 test('soft-delete/restore preserves content and never deletes chats',async context=>{const f=await fixture(context),t=await f.task();const d=await f.app.command('task',{action:'delete',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:1});assert.equal(d.deleted,true);assert.equal((await f.app.command('task',{action:'list',actorId:f.a.id,agentKey:f.a.agentKey})).tasks.length,0);await f.app.command('task',{action:'restore',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:d.revision});assert.equal((await f.app.command('task',{action:'get',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id})).content,'real task');assert.equal(f.sent.length,0);});
 test('direct send is real, explicit-target and idempotent across restart',async context=>{const f=await fixture(context);const args={action:'send',actorId:f.a.id,agentKey:f.a.agentKey,recipientId:f.b.id,content:'hello',requestId:'request-1'};const t=await f.app.command('task',args);assert.equal(f.sent.length,1);assert.equal(f.sent[0].target.sessionId,'chat-b');assert.equal(f.sent[0].replyRequired,true);const restart=createLifecycle(f.opts);await restart.init();assert.equal((await restart.command('task',args)).id,t.id);assert.equal(f.sent.length,1);await assert.rejects(restart.command('task',{...args,content:'different'}),/request|幂等|冲突/);await assert.rejects(restart.command('task',{action:'send',actorId:f.a.id,agentKey:f.a.agentKey,content:'no target'}),/recipient|接收/);});
+test('retrying an implicit send from the prior queue-default release keeps the original accepted route', async context => {
+  const f = await fixture(context);
+  const args = { action: 'send', actorId: f.a.id, agentKey: f.a.agentKey, recipientId: f.b.id, content: 'legacy queue', requestId: 'legacy-send' };
+  const sent = await f.app.command('task', { ...args, deliveryMode: 'queue' });
+  const disk = JSON.parse(await readFile(f.opts.file, 'utf8'));
+  disk.requests[f.a.id + ':' + args.requestId].hash = createHash('sha256')
+    .update(JSON.stringify({ recipientId: args.recipientId, title: '', content: args.content })).digest('hex');
+  await writeFile(f.opts.file, JSON.stringify(disk));
+  const restarted = createLifecycle(f.opts);
+  await restarted.init();
+  assert.equal((await restarted.command('task', args)).id, sent.id);
+  assert.equal((await restarted.command('task', { ...args, deliveryMode: 'queue' })).deliveryMode, 'queue');
+  await assert.rejects(restarted.command('task', { ...args, deliveryMode: 'steer' }), { code: 'request/conflict' });
+  assert.equal(f.sent.length, 1);
+});
 test('sent content refuses fake edits, explicit correction sends a new revision',async context=>{const f=await fixture(context),t=await f.app.command('task',{action:'send',actorId:f.a.id,agentKey:f.a.agentKey,recipientId:f.b.id,content:'original',requestId:'a'});await assert.rejects(f.app.command('task',{action:'edit',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:1,content:'fake'}),/correct|更正/);const c=await f.app.command('task',{action:'correct',requestId:'correction-1',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:1,content:'new',reason:'fix'});assert.equal(c.revision,2);assert.equal(f.sent.length,2);assert.match(f.sent[1].content,/更正|correction/);});
 test('closure requires evidence and both confirmations; notify once without reply',async context=>{const f=await fixture(context),t=await f.app.command('task',{action:'send',actorId:f.a.id,agentKey:f.a.agentKey,recipientId:f.b.id,content:'task',requestId:'a'}),base={actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:1};await assert.rejects(f.app.command('task',{...base,action:'close'}),/验收|confirmation/);await assert.rejects(f.app.command('task',{...base,action:'complete'}),/evidence|证据/);await f.app.command('task',{...base,action:'complete',evidence:'tests passed with artifact hash'});const one=await f.app.command('task',{...base,action:'confirm',verdict:'accepted',evidence:'sender checked'});assert.notEqual(one.state,'closed');const both=await f.app.command('task',{...base,actorId:f.b.id,agentKey:f.b.agentKey,action:'confirm',verdict:'accepted',evidence:'recipient actual acceptance'});assert.equal(both.state,'closed');assert.equal(f.sent.length,2);assert.equal(f.sent[1].replyRequired,false);assert.match(f.sent[1].content,/后续无需回复/);await assert.rejects(f.app.command('task',{...base,action:'edit',content:'bad'}),e=>e.code==='task/closed');await f.app.command('task',{...base,actorId:f.b.id,agentKey:f.b.agentKey,action:'confirm',verdict:'accepted',evidence:'duplicate'});const restart=createLifecycle(f.opts);await restart.init();await restart.command('task',{...base,action:'close'});assert.equal(f.sent.length,2);});
 test('rejection does not close; reopen affects only named task',async context=>{const f=await fixture(context),t=await f.task(),other=await f.task();await f.app.command('task',{action:'send',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:1});await f.app.command('task',{action:'complete',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:1,evidence:'report'});const r=await f.app.command('task',{action:'confirm',actorId:f.b.id,agentKey:f.b.agentKey,taskId:t.id,expectedRevision:1,verdict:'rejected',evidence:'fails'});assert.equal(r.state,'needs_changes');const re=await f.app.command('task',{action:'reopen',actorId:f.a.id,agentKey:f.a.agentKey,taskId:t.id,expectedRevision:1,reason:'new issue'});assert.equal(re.revision,2);assert.equal((await f.app.command('task',{action:'get',actorId:f.a.id,agentKey:f.a.agentKey,taskId:other.id})).revision,1);});
